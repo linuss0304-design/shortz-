@@ -1,0 +1,28 @@
+{
+  "name": "shortz",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Leonida Shorts Studio – 100% klientbaserad PWA för att klippa spelklipp till YouTube Shorts (9:16).",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview --host",
+    "icons": "node scripts/gen-icons.mjs"
+  },
+  "dependencies": {
+    "@fontsource/anton": "^5.3.0",
+    "@fontsource/bungee": "^5.3.0",
+    "@mediabunny/aac-encoder": "^1.66.5",
+    "mediabunny": "^1.66.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.11",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vite-plugin-pwa": "^2.0.0"
+  }
+}
