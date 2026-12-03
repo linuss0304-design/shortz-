@@ -2,7 +2,8 @@ import { store } from '../../state';
 import { MAX_SHORT, type Marker } from '../../types';
 import { fmtTime, fmtBytes } from '../../core/format';
 import { analyzeAudio, NoAudioError } from '../../analysis/runAnalysis';
-import { h, svgIcon, ICONS, section, toast } from '../dom';
+import { h, svgIcon, ICONS, section, toast, toggle, segmented } from '../dom';
+import { timeField } from '../timeField';
 import { MARKER_META } from '../timeline';
 import type { AppCtx, Panel } from '../ctx';
 
@@ -140,6 +141,7 @@ export function clipPanel(app: AppCtx): Panel {
           h('div', { class: 'muted tabular-nums' }, `vid ${fmtTime(m.t)} · styrka ${m.score.toFixed(0)}`))),
       h('p', { class: 'hint' }, 'Gör ett klipp runt höjdpunkten (action hamnar ca 1/3 in):'),
       h('div', { class: 'chip-row' }, ...[10, 15, 30, 60].map((n) => h('button', { type: 'button', class: 'chip chip-accent', onclick: () => clipAround(m, n) }, `${n} s`))),
+      h('button', { type: 'button', class: 'btn-sm btn-accent', onclick: () => slowAround(m.t) }, '🐢 Slow-mo på höjdpunkten'),
     );
     renderMarkers();
   }
@@ -169,6 +171,116 @@ export function clipPanel(app: AppCtx): Panel {
       }),
     );
   }
+
+  /* ---------------- Slow-motion ---------------- */
+  const sm = () => store.get().slowmo;
+  const updSlow = (fn: (s: ReturnType<typeof sm>) => void) => store.update((p) => fn(p.slowmo), 'slowmo');
+
+  function clampRangeToTrim() {
+    updSlow((s) => {
+      const p = store.get();
+      if (s.end <= s.start || s.start < p.trimStart || s.end > p.trimEnd) {
+        const t = Math.max(p.trimStart, Math.min(now(), p.trimEnd - 0.5));
+        s.start = Math.max(p.trimStart, t - 0.5);
+        s.end = Math.min(p.trimEnd, s.start + 2);
+      }
+    });
+  }
+
+  function slowAround(t: number) {
+    updSlow((s) => {
+      const p = store.get();
+      s.enabled = true;
+      s.mode = 'range';
+      s.start = Math.max(p.trimStart, t - 0.4);
+      s.end = Math.min(p.trimEnd, t + 1.6);
+    });
+    syncSlow();
+    app.preview.seek(Math.max(store.get().trimStart, sm().start - 1));
+    toast('🐢 Slow-motion lagd runt höjdpunkten', 'ok');
+  }
+
+  const slowOn = toggle('Slow-motion', sm().enabled, (v) => {
+    updSlow((s) => (s.enabled = v));
+    if (v && sm().mode === 'range') clampRangeToTrim();
+    syncSlow();
+  });
+  const speedSeg = segmented<number>(
+    [
+      { value: 0.5, label: '0,5×' },
+      { value: 0.25, label: '0,25×' },
+    ],
+    sm().speed,
+    (v) => updSlow((s) => (s.speed = v as 0.5 | 0.25)),
+  );
+  const modeSeg = segmented<string>(
+    [
+      { value: 'all', label: 'Hela klippet' },
+      { value: 'range', label: 'Valt intervall' },
+    ],
+    sm().mode,
+    (v) => {
+      updSlow((s) => (s.mode = v as 'all' | 'range'));
+      if (v === 'range') clampRangeToTrim();
+      syncSlow();
+    },
+  );
+  const audioSeg = segmented<string>(
+    [
+      { value: 'pitch', label: '🔊 Djupt (filmiskt)' },
+      { value: 'mute', label: '🔇 Tyst' },
+    ],
+    sm().audio,
+    (v) => updSlow((s) => (s.audio = v as 'pitch' | 'mute')),
+  );
+  // Flyttas starten förbi slutet (eller slutet före starten) följer den andra kanten med, med bibehållen längd
+  const setSlowStart = (v: number) =>
+    updSlow((s) => {
+      const p = store.get();
+      const len = Math.max(0.1, s.end - s.start);
+      s.start = Math.max(p.trimStart, Math.min(v, p.trimEnd - 0.1));
+      if (s.end <= s.start) s.end = Math.min(p.trimEnd, s.start + len);
+    });
+  const setSlowEnd = (v: number) =>
+    updSlow((s) => {
+      const p = store.get();
+      const len = Math.max(0.1, s.end - s.start);
+      s.end = Math.min(p.trimEnd, Math.max(v, p.trimStart + 0.1));
+      if (s.start >= s.end) s.start = Math.max(p.trimStart, s.end - len);
+    });
+  const slowA = timeField('Från', () => sm().start, setSlowStart, now, 'source');
+  const slowB = timeField('Till', () => sm().end, setSlowEnd, now, 'source');
+  const rangeBox = h('div', { class: 'stack-sm' },
+    h('div', { class: 'time-pair' }, slowA.el, slowB.el),
+    h('button', { type: 'button', class: 'btn-sm', onclick: () => slowAround(now()) }, 'Markera runt spelhuvudet'),
+    h('p', { class: 'hint' }, 'Dra de små handtagen i det röda slow-motion-spåret under tidslinjen.'));
+  const slowOut = h('p', { class: 'hint tabular-nums' });
+  const slowBody = h('div', { class: 'stack-sm' },
+    h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Hastighet'), speedSeg.el),
+    h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Omfång'), modeSeg.el),
+    rangeBox,
+    h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Spelljud under slow-motion'), audioSeg.el),
+    slowOut);
+
+  function syncSlow() {
+    const s = sm();
+    slowOn.set(s.enabled);
+    speedSeg.set(s.speed);
+    modeSeg.set(s.mode);
+    audioSeg.set(s.audio);
+    slowBody.classList.toggle('hidden', !s.enabled);
+    rangeBox.classList.toggle('hidden', s.mode !== 'range');
+    slowA.sync();
+    slowB.sync();
+    const map = store.timeMap();
+    const out = map.duration;
+    const p = store.get();
+    slowOut.textContent = `Färdig längd: ${out.toFixed(1)} s (källa ${(p.trimEnd - p.trimStart).toFixed(1)} s)${
+      out > MAX_SHORT ? ' ⚠️ Längre än 60 s – korta klippet eller intervallet.' : ''
+    } Tips: klipp inspelade i 60 fps eller mer blir mjukast i slow-motion.`;
+  }
+
+  const slowCard = section('Slow-motion', slowOn.el, slowBody);
 
   app.timeline.onMarkerTap = (m) => {
     app.showTab('clip');
@@ -212,8 +324,9 @@ export function clipPanel(app: AppCtx): Panel {
     startLbl.textContent = fmtTime(p.trimStart);
     endLbl.textContent = fmtTime(p.trimEnd);
     lenLbl.textContent = `${(p.trimEnd - p.trimStart).toFixed(1)} s`;
+    if (reason !== 'markers') syncSlow();
     if (reason === 'markers' || reason === 'media') renderMarkers();
   }
 
-  return { el: h('div', { class: 'panel-stack' }, trimCard, hlCard, infoCard), refresh };
+  return { el: h('div', { class: 'panel-stack' }, trimCard, slowCard, hlCard, infoCard), refresh };
 }

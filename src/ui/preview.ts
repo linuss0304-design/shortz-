@@ -2,7 +2,7 @@ import { store } from '../state';
 import { Compositor } from '../core/compositor';
 import { hitRegion, panView, zoomView, regionsFor, defaultViews } from '../core/geometry';
 import { radioGain } from '../core/audioMix';
-import { getAudioCtx } from '../core/audioCtx';
+import { getAudioCtx, disablePitchCorrection } from '../core/audioCtx';
 import { fmtTime } from '../core/format';
 import { OUT_W, OUT_H, type ViewKey } from '../types';
 import { h, svgIcon, ICONS } from './dom';
@@ -38,6 +38,7 @@ export class Preview {
     this.video = h('video', { playsInline: true, preload: 'auto', class: 'hidden' });
     this.video.setAttribute('playsinline', '');
     this.video.setAttribute('webkit-playsinline', '');
+    disablePitchCorrection(this.video);
     this.canvas = h('canvas', { class: 'preview-canvas', 'aria-label': 'Förhandsvisning 9:16. Dra för att panorera, nyp för att zooma.' });
     this.ctx = this.canvas.getContext('2d', { alpha: false })!;
     this.playBtn = h('button', { type: 'button', class: 'play-btn', 'aria-label': 'Spela/pausa', onclick: () => this.togglePlay() }, svgIcon(ICONS.play, 'w-7 h-7'));
@@ -164,7 +165,8 @@ export class Preview {
     const s = store.get().music;
     if (!m || !s) return;
     const p = store.get();
-    const want = s.offset + (this.video.currentTime - p.trimStart);
+    // Musiken går i utdatatid (oberoende av slow-motion i videon)
+    const want = s.offset + store.timeMap().toOutput(this.video.currentTime);
     const inside = this.video.currentTime >= p.trimStart && want >= 0 && want < (m.duration || s.duration);
     if (!this.playing || !inside) {
       if (!m.paused) m.pause();
@@ -178,7 +180,9 @@ export class Preview {
   private applyGain() {
     const p = store.get();
     const t = this.video.currentTime;
-    const g = p.gameVolume * radioGain(p.ranges, t);
+    const map = store.timeMap();
+    const muteSlow = p.slowmo.enabled && p.slowmo.audio === 'mute';
+    const g = p.gameVolume * radioGain(p.ranges, t) * (muteSlow ? 1 - map.slowAmount(t) : 1);
     if (this.gameGain) {
       const ac = this.gameGain.context;
       this.gameGain.gain.setTargetAtTime(g, ac.currentTime, 0.015);
@@ -192,7 +196,9 @@ export class Preview {
 
   private emitTime() {
     const t = this.video.currentTime;
-    this.timeLabel.textContent = `${fmtTime(Math.max(0, t - store.get().trimStart))} / ${fmtTime(store.get().trimEnd - store.get().trimStart)}`;
+    const map = store.timeMap();
+    const slow = map.rateAt(t) < 1 ? ` · ${map.rateAt(t)}×` : '';
+    this.timeLabel.textContent = `${fmtTime(Math.max(0, map.toOutput(t)))} / ${fmtTime(map.duration)}${slow}`;
     for (const l of this.timeListeners) l(t, this.playing);
   }
 
@@ -214,6 +220,9 @@ export class Preview {
     const p = store.get();
     if (!p.media) return;
     const t = this.video.currentTime;
+    // Slow-motion: videoelementets hastighet följer tidsmappningen (samma som exporten)
+    const rate = store.timeMap().rateAt(t);
+    if (Math.abs(this.video.playbackRate - rate) > 1e-3) this.video.playbackRate = rate;
     if (this.playing) {
       if (t >= p.trimEnd || t < p.trimStart - 0.25) {
         this.video.currentTime = p.trimStart;

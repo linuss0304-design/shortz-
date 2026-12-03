@@ -22,6 +22,7 @@ import { loadFonts } from '../core/fonts';
 import { radioGain, softClip } from '../core/audioMix';
 import type { RenderSpec, AudioSpec } from '../types';
 import type { Ctx2D } from '../core/canvas';
+import { TimeMap } from '../core/timemap';
 
 export interface ExportJob {
   file: File;
@@ -63,20 +64,28 @@ self.onmessage = async (e: MessageEvent<{ type: 'start'; job: ExportJob } | { ty
   }
 };
 
-function bitrateFor(w: number, h: number, fps: number, quality: 'standard' | 'high') {
+export function bitrateFor(w: number, h: number, fps: number, quality: 'standard' | 'high', enhance = false) {
   const base = (w * h) / (1080 * 1920);
-  const mbps = (fps >= 60 ? 14 : 10) * (quality === 'high' ? 1.6 : 1) * base;
-  return Math.round(mbps * 1_000_000);
+  let mbps = (fps >= 60 ? 14 : 10) * (quality === 'high' ? 1.6 : 1);
+  // "Förbättra kvalitet": minst 18 Mbps (30 fps) / 24 Mbps (60 fps) vid 1080x1920,
+  // så att detaljerna överlever YouTubes omkodning bättre
+  if (enhance) mbps = Math.max(mbps, fps >= 60 ? 24 : 18);
+  return Math.round(mbps * base * 1_000_000);
 }
 
-async function pickVideoSize(fps: number, quality: 'standard' | 'high') {
+async function pickVideoSize(fps: number, quality: 'standard' | 'high', enhance: boolean) {
   if (typeof VideoEncoder === 'undefined') return null;
   for (const [w, h] of [
     [1080, 1920],
     [720, 1280],
   ] as const) {
-    const bitrate = bitrateFor(w, h, fps, quality);
-    if (await canEncodeVideo('avc', { width: w, height: h, quality: new Quality({ bitrate }), frameRate: fps })) return { w, h, bitrate };
+    const bitrate = bitrateFor(w, h, fps, quality, enhance);
+    // Kvalitetsläget vill ha konstant bitrate (VBR underskrider målet på enkelt innehåll), men alla
+    // hårdvarukodare stöder inte det – då samma höga bitrate i variabelt läge.
+    const modes: ('constant' | 'variable')[] = enhance ? ['constant', 'variable'] : ['variable'];
+    for (const bitrateMode of modes) {
+      if (await canEncodeVideo('avc', { width: w, height: h, quality: new Quality({ bitrate, bitrateMode }), frameRate: fps })) return { w, h, bitrate, bitrateMode };
+    }
   }
   return null;
 }
@@ -111,7 +120,7 @@ async function runExport(job: ExportJob) {
     if (!(await vTrack.canDecode())) {
       return post({ type: 'unsupported', reason: `Videokodeken (${await vTrack.getCodec()}) kan inte avkodas med WebCodecs här` });
     }
-    const size = await pickVideoSize(fps, job.quality);
+    const size = await pickVideoSize(fps, job.quality, spec.enhance);
     if (!size) return post({ type: 'unsupported', reason: 'H.264-kodning via WebCodecs stöds inte på enheten' });
 
     const aTrack = await input.getPrimaryAudioTrack();
@@ -127,6 +136,7 @@ async function runExport(job: ExportJob) {
 
     const W = size.w;
     const H = size.h;
+    console.info(`[LI3] video ${W}x${H} @${fps} fps · ${(size.bitrate / 1e6).toFixed(1)} Mbps (${size.bitrateMode})${spec.enhance ? ' · förbättrad' : ''}`);
     const canvas = new OffscreenCanvas(W, H);
     const ctx = canvas.getContext('2d', { alpha: false }) as Ctx2D;
     const comp = new Compositor();
@@ -135,7 +145,7 @@ async function runExport(job: ExportJob) {
     activeOutput = output;
     const videoSource = new CanvasSource(canvas, {
       codec: 'avc',
-      quality: new Quality({ bitrate: size.bitrate }),
+      quality: new Quality({ bitrate: size.bitrate, bitrateMode: size.bitrateMode }),
       keyFrameInterval: 1,
       latencyMode: 'quality',
     });
@@ -154,7 +164,9 @@ async function runExport(job: ExportJob) {
 
     const t0 = audio.trimStart;
     const t1 = audio.trimEnd;
-    const dur = t1 - t0;
+    // Utdatatid ↔ källtid (slow-motion). Varje bildruta och varje ljudsampel mappas med samma funktion.
+    const map = new TimeMap(t0, t1, spec.slowmo);
+    const dur = map.duration;
     const totalFrames = Math.max(1, Math.round(dur * fps));
 
     // ---------- Ljud (strömmande, interfolieras med video) ----------
@@ -187,7 +199,8 @@ async function runExport(job: ExportJob) {
     try {
       for (let i = 0; i < totalFrames; i++) {
         if (cancelled) throw new Error('Avbruten');
-        const tSrc = t0 + i / fps;
+        const tOut = i / fps;
+        const tSrc = Math.min(t1, map.toSource(tOut));
         // Stega fram källbildrutor; stäng varje ersatt bildruta direkt (minnessnålt)
         while (next && next.timestamp <= tSrc + 1e-4) {
           cur?.close();
@@ -210,7 +223,7 @@ async function runExport(job: ExportJob) {
             src = { img: frame.toCanvasImageSource(), w: frame.displayWidth, h: frame.displayHeight };
           }
         }
-        comp.drawFrame(ctx, W, H, src, spec, tSrc);
+        comp.drawFrame(ctx, W, H, src, spec, tSrc, tOut);
         await videoSource.add(i / fps, 1 / fps);
         if (audioPump) await audioPump.fillUntil((i + 1) / fps + 0.3);
 
@@ -257,19 +270,106 @@ async function runExport(job: ExportJob) {
 }
 
 /**
- * Strömmande ljudmix: spelljud (med radioskydd + volym) + egen musik.
- * Varje avkodad AudioSample kopieras till små buffertar, mixas och stängs direkt.
+ * Strömmande ljudmix: spelljud (radioskydd + volym + slow-motion) + egen musik.
+ *
+ * Ljudet genereras i *utdatatid*: för varje utdatasampel n (tid τ = n/sr) slås källtiden
+ * t = map.toSource(τ) upp och spelljudet interpoleras linjärt där. I slow-motion blir det
+ * varispeed (lägre tonhöjd, som när man saktar ner film) och synken mot bilden är exakt per sampel,
+ * eftersom videon använder samma mappning. Musiken följer utdatatiden och spelas i normal fart.
+ * Avkodade AudioSamples kopieras till en liten ringbuffert och stängs direkt.
  */
 function makeAudioPump(dest: AudioSampleSource, aTrack: import('mediabunny').InputAudioTrack | null, job: ExportJob) {
   const { audio, music } = job;
   const t0 = audio.trimStart;
   const t1 = audio.trimEnd;
-  const dur = t1 - t0;
-  let written = 0; // sekunder (utdatatid) som skrivits
-  let srcIter: AsyncIterator<AudioSample> | null = aTrack ? new AudioSampleSink(aTrack).samples(t0, t1)[Symbol.asyncIterator]() : null;
-  let srcDone = !srcIter;
+  const map = new TimeMap(t0, t1, audio.slowmo);
+  const dur = map.duration;
+  const muteSlow = audio.slowmo.enabled && audio.slowmo.audio === 'mute';
   const musicRate = music?.sampleRate ?? 48000;
-  let lastSrcRate = 0;
+
+  let srcIter: AsyncIterator<AudioSample> | null = aTrack
+    ? new AudioSampleSink(aTrack).samples(Math.max(0, t0 - 0.05), t1 + 0.1)[Symbol.asyncIterator]()
+    : null;
+  let srcDone = !srcIter;
+  let sr = 0; // samplingsfrekvens (källans om den finns, annars musikens)
+
+  // Ringbuffert för källjud (stereo) – index 0 motsvarar källtid bufT0
+  let bufL = new Float32Array(0);
+  let bufR = new Float32Array(0);
+  let bufStart = 0; // första giltiga index
+  let bufLen = 0; // antal giltiga sampel från bufStart
+  let bufT0 = 0; // källtid för index bufStart
+  let haveSrc = false;
+
+  const ensureCap = (extra: number) => {
+    if (bufStart + bufLen + extra <= bufL.length) return;
+    const need = bufLen + extra;
+    const cap = Math.max(need * 2, 65536);
+    const nL = new Float32Array(cap);
+    const nR = new Float32Array(cap);
+    nL.set(bufL.subarray(bufStart, bufStart + bufLen));
+    nR.set(bufR.subarray(bufStart, bufStart + bufLen));
+    bufL = nL;
+    bufR = nR;
+    bufStart = 0;
+  };
+
+  /** Läser en AudioSample till ringbufferten. Returnerar false när källan är slut. */
+  async function pullSource(): Promise<boolean> {
+    if (srcDone || !srcIter) return false;
+    const r = await srcIter.next();
+    if (r.done) {
+      srcDone = true;
+      return false;
+    }
+    const s = r.value;
+    try {
+      const ch = s.numberOfChannels;
+      const fr = s.numberOfFrames;
+      if (!haveSrc) {
+        sr = s.sampleRate;
+        bufT0 = s.timestamp;
+        haveSrc = true;
+      }
+      // Placera enligt tidsstämpel: luckor fylls med tystnad, överlapp hoppas över
+      const endT = bufT0 + bufLen / sr;
+      let skip = 0;
+      let pad = Math.round((s.timestamp - endT) * sr);
+      if (pad < 0) {
+        skip = Math.min(fr, -pad);
+        pad = 0;
+      }
+      pad = Math.min(pad, sr * 2);
+      const n = fr - skip;
+      if (n <= 0 && pad === 0) return true;
+      ensureCap(pad + Math.max(0, n));
+      const w = bufStart + bufLen;
+      bufL.fill(0, w, w + pad);
+      bufR.fill(0, w, w + pad);
+      if (n > 0) {
+        const tmp = new Float32Array(n);
+        s.copyTo(tmp, { planeIndex: 0, format: 'f32-planar', frameOffset: skip, frameCount: n });
+        bufL.set(tmp, w + pad);
+        if (ch > 1) s.copyTo(tmp, { planeIndex: 1, format: 'f32-planar', frameOffset: skip, frameCount: n });
+        bufR.set(tmp, w + pad);
+      }
+      bufLen += pad + Math.max(0, n);
+      return true;
+    } finally {
+      s.close();
+    }
+  }
+
+  /** Släpp sampel som ligger före källtid t (behåll lite marginal). */
+  const dropBefore = (t: number) => {
+    const k = Math.floor((t - bufT0) * sr) - 4;
+    if (k > 0) {
+      const d = Math.min(k, bufLen);
+      bufStart += d;
+      bufLen -= d;
+      bufT0 += d / sr;
+    }
+  };
 
   const musicAt = (ch: number, outT: number) => {
     if (!music) return 0;
@@ -278,86 +378,69 @@ function makeAudioPump(dest: AudioSampleSource, aTrack: import('mediabunny').Inp
     return idx >= 0 && idx < arr.length ? arr[idx] : 0;
   };
 
-  async function emit(planes: Float32Array[], frames: number, sampleRate: number, outT: number) {
-    const data = new Float32Array(frames * 2);
-    data.set(planes[0].subarray(0, frames), 0);
-    data.set(planes[1].subarray(0, frames), frames);
-    const s = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: outT });
-    try {
-      await dest.add(s);
-    } finally {
-      s.close();
-    }
-  }
+  let written = 0; // antal utdatasampel som skrivits
+  const CHUNK = 2048;
 
   return {
     async fillUntil(outLimit: number, flush = false) {
-      const limit = Math.min(outLimit, dur);
-      while (written < limit - 1e-6) {
-        if (!srcDone && srcIter) {
-          const r = await srcIter.next();
-          if (r.done) {
-            srcDone = true;
-            continue;
-          }
-          const s = r.value;
-          try {
-            const sr = s.sampleRate;
-            lastSrcRate = sr;
-            const ch = s.numberOfChannels;
-            const fr = s.numberOfFrames;
-            // Trimma bort delar utanför [t0, t1]
-            let startF = Math.max(0, Math.ceil((t0 - s.timestamp) * sr));
-            let endF = Math.min(fr, Math.floor((t1 - s.timestamp) * sr));
-            // Undvik överlapp med redan skrivet ljud
-            const writtenSrcT = t0 + written;
-            startF = Math.max(startF, Math.round((writtenSrcT - s.timestamp) * sr));
-            if (endF <= startF) continue;
-            const n = endF - startF;
-            const inPlanes: Float32Array[] = [];
-            for (let c = 0; c < ch; c++) {
-              const p = new Float32Array(n);
-              s.copyTo(p, { planeIndex: c, format: 'f32-planar', frameOffset: startF, frameCount: n });
-              inPlanes.push(p);
-            }
-            const L = new Float32Array(n);
-            const R = new Float32Array(n);
-            const baseT = s.timestamp + startF / sr;
-            for (let k = 0; k < n; k++) {
-              const tSrc = baseT + k / sr;
-              const g = audio.gameVolume * radioGain(audio.ranges, tSrc);
-              const outT = tSrc - t0;
-              const l = inPlanes[0][k];
-              const r2 = ch > 1 ? inPlanes[1][k] : l;
-              L[k] = softClip(l * g + musicAt(0, outT) * audio.musicVolume);
-              R[k] = softClip(r2 * g + musicAt(1, outT) * audio.musicVolume);
-            }
-            await emit([L, R], n, sr, baseT - t0);
-            written = Math.max(written, baseT - t0 + n / sr);
-          } finally {
-            s.close();
-          }
-        } else {
-          // Inget (mer) spelljud: fyll med musik/tystnad i 100 ms-block
-          const sr = lastSrcRate || musicRate;
-          const n = Math.max(1, Math.min(Math.round(sr * 0.1), Math.round((dur - written) * sr)));
-          if (dur - written <= 1 / sr) break;
-          const L = new Float32Array(n);
-          const R = new Float32Array(n);
-          for (let k = 0; k < n; k++) {
-            const outT = written + k / sr;
-            L[k] = softClip(musicAt(0, outT) * audio.musicVolume);
-            R[k] = softClip(musicAt(1, outT) * audio.musicVolume);
-          }
-          await emit([L, R], n, sr, written);
-          written += n / sr;
+      // Fastställ samplingsfrekvens (behöver första källsamplet)
+      if (!sr) {
+        if (srcIter && !srcDone) await pullSource();
+        if (!sr) sr = musicRate;
+      }
+      const limitT = Math.min(outLimit, dur);
+      const total = Math.round(dur * sr);
+      while (written < total && written / sr < limitT - 1e-9) {
+        const n = Math.min(CHUNK, total - written);
+        // Källtid som behövs för sista sampel i blocket (+1 för interpolation)
+        const needT = map.toSource((written + n) / sr) + 2 / sr;
+        while (!srcDone && (!haveSrc || bufT0 + bufLen / sr < needT)) {
+          if (!(await pullSource())) break;
         }
+        const L = new Float32Array(n);
+        const R = new Float32Array(n);
+        for (let k = 0; k < n; k++) {
+          const outT = (written + k) / sr;
+          const tSrc = map.toSource(outT);
+          let gl = 0;
+          let gr = 0;
+          if (haveSrc && tSrc >= t0 && tSrc < t1) {
+            const pos = (tSrc - bufT0) * sr;
+            const i0 = Math.floor(pos);
+            const f = pos - i0;
+            if (i0 >= 0 && i0 + 1 < bufLen) {
+              const a = bufStart + i0;
+              gl = bufL[a] + (bufL[a + 1] - bufL[a]) * f;
+              gr = bufR[a] + (bufR[a + 1] - bufR[a]) * f;
+            } else if (i0 >= 0 && i0 < bufLen) {
+              gl = bufL[bufStart + i0];
+              gr = bufR[bufStart + i0];
+            }
+            let g = audio.gameVolume * radioGain(audio.ranges, tSrc);
+            if (muteSlow) g *= 1 - map.slowAmount(tSrc);
+            gl *= g;
+            gr *= g;
+          }
+          L[k] = softClip(gl + musicAt(0, outT) * audio.musicVolume);
+          R[k] = softClip(gr + musicAt(1, outT) * audio.musicVolume);
+        }
+        const data = new Float32Array(n * 2);
+        data.set(L, 0);
+        data.set(R, n);
+        const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate: sr, timestamp: written / sr });
+        try {
+          await dest.add(sample);
+        } finally {
+          sample.close();
+        }
+        written += n;
+        if (haveSrc) dropBefore(map.toSource(written / sr));
       }
       if (flush && srcIter && !srcDone) {
         await srcIter.return?.(undefined);
         srcDone = true;
+        srcIter = null;
       }
-      srcIter = srcDone ? null : srcIter;
     },
   };
 }

@@ -58,8 +58,9 @@ function boot() {
     'section',
     { class: 'import-screen' },
     h('div', { class: 'import-hero' },
-      h('div', { class: 'sunset', 'aria-hidden': 'true' }),
-      h('h1', { class: 'brand-xl' }, h('span', { class: 'brand-pink' }, 'LEONIDA'), h('br'), h('span', { class: 'brand-cyan' }, 'SHORTS'), ' STUDIO'),
+      h('div', { class: 'hero-glow', 'aria-hidden': 'true' }),
+      h('h1', { class: 'brand-xl' }, 'LI3'),
+      h('p', { class: 'brand-xl-sub' }, 'SHORTS STUDIO'),
       h('p', { class: 'tagline' }, 'Gör YouTube Shorts av dina spelklipp – direkt i mobilen. Ingen server, ingen uppladdning.')),
     h('button', { type: 'button', class: 'import-btn', onclick: () => fileInput.click() },
       svgIcon(ICONS.upload, 'w-12 h-12'),
@@ -87,7 +88,7 @@ function boot() {
 
   const installBtn = h('button', { type: 'button', class: 'chip chip-accent hidden' }, 'Installera');
   const header = h('header', { class: 'topbar' },
-    h('div', { class: 'brand' }, h('span', { class: 'brand-pink' }, 'LEONIDA'), h('span', { class: 'brand-cyan' }, ' SHORTS')),
+    h('div', { class: 'brand' }, h('span', { class: 'brand-li3' }, 'LI3'), h('span', { class: 'brand-sub' }, 'SHORTS')),
     h('div', { class: 'flex items-center gap-2' },
       installBtn,
       h('span', { class: `engine-pill ${webCodecsLikelySupported() ? 'ok' : 'warn'}` }, webCodecsLikelySupported() ? 'WebCodecs' : 'Fallback')));

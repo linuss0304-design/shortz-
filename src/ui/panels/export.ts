@@ -1,7 +1,7 @@
 import { store } from '../../state';
 import { fmtBytes } from '../../core/format';
 import { ExportSession, UnsupportedError, webCodecsLikelySupported, type ExportResult } from '../../export/exporter';
-import { h, svgIcon, ICONS, section, segmented, toast } from '../dom';
+import { h, svgIcon, ICONS, section, segmented, toast, toggle } from '../dom';
 import type { AppCtx, Panel } from '../ctx';
 
 export function exportPanel(app: AppCtx): Panel {
@@ -40,6 +40,36 @@ export function exportPanel(app: AppCtx): Panel {
   );
 
   const summary = h('p', { class: 'export-summary' });
+
+  // "Förbättra kvalitet" – 1-knappsläge med live-förhandsvisning (compositorn läser exportSettings.enhance)
+  const enhanceState = h('span', { class: 'enhance-state' });
+  const enhanceBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'enhance-btn',
+      'aria-pressed': 'false',
+      onclick: () => {
+        store.update((p) => (p.exportSettings.enhance = !p.exportSettings.enhance), 'export');
+        syncEnhance();
+        toast(es().enhance ? '✨ Förbättra kvalitet: PÅ – se förhandsvisningen' : 'Förbättra kvalitet: AV');
+      },
+    },
+    h('span', { class: 'enhance-icon', 'aria-hidden': 'true' }, '✨'),
+    h('span', { class: 'enhance-text' },
+      h('strong', null, 'Förbättra kvalitet'),
+      h('small', null, 'Skärpa + klarhet + kontrast/färgdjup · 18–24 Mbps')),
+    enhanceState,
+  );
+  function syncEnhance() {
+    const on = es().enhance;
+    enhanceBtn.setAttribute('aria-pressed', String(on));
+    enhanceState.textContent = on ? 'PÅ' : 'AV';
+  }
+  syncEnhance();
+  const autoSave = toggle('Spara till mobilen automatiskt när exporten är klar', es().autoSave, (v) =>
+    store.update((p) => (p.exportSettings.autoSave = v), 'export'),
+  );
 
   // Progress-vy
   const pct = h('div', { class: 'pct' }, '0', h('span', null, '%'));
@@ -128,7 +158,7 @@ export function exportPanel(app: AppCtx): Panel {
     if (resultUrl) URL.revokeObjectURL(resultUrl);
     resultUrl = URL.createObjectURL(r.blob);
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    const filename = `leonida-short-${stamp}.${r.ext}`;
+    const filename = `li3-short-${stamp}.${r.ext}`;
     const file = new File([r.blob], filename, { type: r.blob.type || (r.ext === 'mp4' ? 'video/mp4' : 'video/webm') });
     const video = h('video', { src: resultUrl, controls: true, playsInline: true, loop: true, class: 'result-video' });
     video.setAttribute('playsinline', '');
@@ -152,26 +182,37 @@ export function exportPanel(app: AppCtx): Panel {
       toast('Nedladdning startad', 'ok');
     };
 
+    const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    // Ett tryck = direkt nedladdning (ingen delningsmeny). "Dela" finns som valfri knapp bredvid.
     resultView.replaceChildren(
       h('h3', { class: 'card-title' }, '✅ Din Short är klar'),
       video,
       h('p', { class: 'hint tabular-nums' }, `${r.width}×${r.height} · ${fmtBytes(r.blob.size)} · ${r.note ?? r.method} · ${secs.toFixed(1)} s`),
-      ...(canShare
-        ? [h('button', { type: 'button', class: 'btn-export', onclick: share }, svgIcon(ICONS.share, 'w-7 h-7'), h('span', null, 'SPARA TILL MOBILEN / DELA'))]
-        : []),
-      h('button', { type: 'button', class: canShare ? 'btn-ghost w-full' : 'btn-export', onclick: download }, svgIcon(ICONS.download, canShare ? 'w-5 h-5' : 'w-7 h-7'), h('span', null, canShare ? 'Ladda ner fil' : 'SPARA TILL MOBILEN')),
-      h('p', { class: 'hint' }, canShare ? 'Tips: välj "Spara video" i delningsmenyn för att lägga den i kamerarullen.' : 'Filen hamnar i Hämtade filer.'),
+      h('div', { class: 'save-row' },
+        h('button', { type: 'button', class: 'btn-export', onclick: download }, svgIcon(ICONS.download, 'w-7 h-7'), h('span', null, 'SPARA TILL MOBILEN')),
+        ...(canShare
+          ? [h('button', { type: 'button', class: 'btn-share', onclick: share, 'aria-label': 'Dela' }, svgIcon(ICONS.share, 'w-6 h-6'), h('span', null, 'Dela'))]
+          : [])),
+      h('p', { class: 'hint' }, isIos
+        ? 'iPhone: filen sparas i Filer → Hämtade filer. Vill du ha den i Bilder, tryck "Dela" → "Spara video".'
+        : 'Filen sparas direkt i Hämtade filer / Nedladdningar.'),
     );
     resultView.classList.remove('hidden');
-    resultView.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // Scrolla bara panelen (scrollIntoView skulle även flytta hela sidan och dölja förhandsvisningen)
+    const host = resultView.closest('.panel-host');
+    if (host) host.scrollTo({ top: host.scrollTop + resultView.getBoundingClientRect().top - host.getBoundingClientRect().top - 8, behavior: 'smooth' });
+    else resultView.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (es().autoSave) download();
   }
 
   function refresh() {
     const p = store.get();
     if (!p.media) return;
-    const len = p.trimEnd - p.trimStart;
+    const len = store.timeMap().duration;
     const modeName = { crop: 'Full 9:16 Crop', blur: 'Leonida Blur-Fill', split: 'Action Split' }[p.mode];
-    summary.textContent = `${len.toFixed(1)} s · ${modeName} · ${p.subtitles.length} undertexter · ${p.ranges.length} radioskydd${p.music ? ' · musik' : ''}`;
+    const slow = p.slowmo.enabled ? ` · slow-mo ${p.slowmo.speed}× (${p.slowmo.mode === 'all' ? 'hela' : 'intervall'})` : '';
+    summary.textContent = `${len.toFixed(1)} s · ${modeName}${slow} · ${p.subtitles.length} undertexter · ${p.ranges.length} radioskydd${p.music ? ' · musik' : ''}${p.exportSettings.enhance ? ' · ✨ förbättrad' : ''}`;
+    syncEnhance();
   }
 
   const settings = section(
@@ -180,7 +221,8 @@ export function exportPanel(app: AppCtx): Panel {
     h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Kvalitet'), quality.el),
     h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Motor'), engine.el),
     engineInfo,
+    autoSave.el,
   );
-  const action = h('section', { class: 'card card-glow' }, summary, exportBtn, fallbackBtn, progressView, resultView);
+  const action = h('section', { class: 'card card-glow' }, summary, enhanceBtn, exportBtn, fallbackBtn, progressView, resultView);
   return { el: h('div', { class: 'panel-stack' }, action, settings), refresh };
 }

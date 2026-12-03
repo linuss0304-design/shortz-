@@ -6,10 +6,10 @@ import type { Preview } from './preview';
 import type { Thumb } from '../media/thumbnails';
 
 export const MARKER_META: Record<Marker['kind'], { icon: string; label: string; color: string }> = {
-  explosion: { icon: '💥', label: 'Explosion', color: '#ffb800' },
-  gunfire: { icon: '🔫', label: 'Skottlossning', color: '#ff2a85' },
-  crash: { icon: '🚗', label: 'Krasch', color: '#00f0ff' },
-  impact: { icon: '⚡', label: 'Smäll', color: '#c084fc' },
+  explosion: { icon: '💥', label: 'Explosion', color: '#ff1a3c' },
+  gunfire: { icon: '🔫', label: 'Skottlossning', color: '#ff4d63' },
+  crash: { icon: '🚗', label: 'Krasch', color: '#ff2a4b' },
+  impact: { icon: '⚡', label: 'Smäll', color: '#c0122f' },
 };
 
 const MIN_CLIP = 1;
@@ -25,6 +25,10 @@ export class Timeline {
   private ctx: CanvasRenderingContext2D;
   private markersLane: HTMLElement;
   private radioLane: HTMLElement;
+  private slowLane: HTMLElement;
+  private slowBand: HTMLElement;
+  private slowA: HTMLElement;
+  private slowB: HTMLElement;
   private winEl: HTMLElement;
   private hStart: HTMLElement;
   private hEnd: HTMLElement;
@@ -51,6 +55,10 @@ export class Timeline {
     this.track = h('div', { class: 'tl-track' }, this.canvas, this.winEl, this.playhead, this.hStart, this.hEnd);
     this.markersLane = h('div', { class: 'tl-markers' });
     this.radioLane = h('div', { class: 'tl-radio' });
+    this.slowBand = h('div', { class: 'tl-slow-band' }, h('span', { class: 'tl-slow-label' }, ''));
+    this.slowA = h('div', { class: 'tl-slow-handle', role: 'slider', 'aria-label': 'Slow-motion start', tabindex: '0' });
+    this.slowB = h('div', { class: 'tl-slow-handle', role: 'slider', 'aria-label': 'Slow-motion slut', tabindex: '0' });
+    this.slowLane = h('div', { class: 'tl-slow hidden' }, this.slowBand, this.slowA, this.slowB);
     this.footStart = h('span', { class: 'tabular-nums' });
     this.footLen = h('span', { class: 'tl-len' });
     this.footEnd = h('span', { class: 'tabular-nums' });
@@ -60,6 +68,7 @@ export class Timeline {
       { class: 'timeline' },
       this.markersLane,
       this.track,
+      this.slowLane,
       this.radioLane,
       h('div', { class: 'tl-foot' }, this.footStart, this.footLen, this.zoomBtn, this.footEnd),
     );
@@ -128,10 +137,34 @@ export class Timeline {
     this.hStart.setAttribute('aria-valuetext', fmtTime(p.trimStart));
     this.hEnd.setAttribute('aria-valuetext', fmtTime(p.trimEnd));
     const len = p.trimEnd - p.trimStart;
+    const map = store.timeMap();
     this.footStart.textContent = fmtTime(p.trimStart);
     this.footEnd.textContent = fmtTime(p.trimEnd);
-    this.footLen.textContent = `${len.toFixed(1)} s${len >= MAX_SHORT - 0.05 ? ' · MAX' : ''}`;
-    this.footLen.classList.toggle('is-max', len >= MAX_SHORT - 0.05);
+    const outLen = map.duration;
+    this.footLen.textContent = map.slow
+      ? `${len.toFixed(1)} s → ${outLen.toFixed(1)} s`
+      : `${len.toFixed(1)} s${len >= MAX_SHORT - 0.05 ? ' · MAX' : ''}`;
+    this.footLen.classList.toggle('is-max', outLen >= MAX_SHORT - 0.05);
+
+    // Slow-motion-spår
+    const sm = p.slowmo;
+    this.slowLane.classList.toggle('hidden', !sm.enabled);
+    if (sm.enabled) {
+      const a = sm.mode === 'all' ? p.trimStart : Math.max(p.trimStart, Math.min(p.trimEnd, sm.start));
+      const b = sm.mode === 'all' ? p.trimEnd : Math.max(p.trimStart, Math.min(p.trimEnd, sm.end));
+      const xa = this.x(a);
+      const xb = this.x(b);
+      this.slowBand.style.left = `${xa}px`;
+      this.slowBand.style.width = `${Math.max(2, xb - xa)}px`;
+      (this.slowBand.firstChild as HTMLElement).textContent = `${sm.speed}×`;
+      const handles = sm.mode === 'range';
+      this.slowA.classList.toggle('hidden', !handles);
+      this.slowB.classList.toggle('hidden', !handles);
+      this.slowA.style.left = `${xa}px`;
+      this.slowB.style.left = `${xb}px`;
+      this.slowA.setAttribute('aria-valuetext', fmtTime(a));
+      this.slowB.setAttribute('aria-valuetext', fmtTime(b));
+    }
 
     // Markörer
     this.markersLane.replaceChildren(
@@ -195,7 +228,7 @@ export class Timeline {
       this.canvas.height = H;
     }
     const ctx = this.ctx;
-    ctx.fillStyle = '#120726';
+    ctx.fillStyle = '#0a0a0a';
     ctx.fillRect(0, 0, W, H);
     // Miniatyrer
     if (this.thumbs.length) {
@@ -207,7 +240,7 @@ export class Timeline {
         for (const th of this.thumbs) if (Math.abs(th.t - tt) < Math.abs(best.t - tt)) best = th;
         ctx.drawImage(best.img, x, 0, tw, H);
       }
-      ctx.fillStyle = 'rgba(7,2,15,0.35)';
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
       ctx.fillRect(0, 0, W, H);
     }
     // Energikurva
@@ -223,8 +256,8 @@ export class Timeline {
       ctx.lineTo(W, H);
       ctx.closePath();
       const g = ctx.createLinearGradient(0, 0, 0, H);
-      g.addColorStop(0, 'rgba(255,42,133,0.85)');
-      g.addColorStop(1, 'rgba(255,184,0,0.25)');
+      g.addColorStop(0, 'rgba(255,26,60,0.9)');
+      g.addColorStop(1, 'rgba(255,26,60,0.2)');
       ctx.fillStyle = g;
       ctx.fill();
     }
@@ -292,6 +325,48 @@ export class Timeline {
     };
     dragHandle(this.hStart, 'start');
     dragHandle(this.hEnd, 'end');
+
+    // Slow-motion-handtag (valt intervall), begränsade till trim-fönstret
+    const setSlow = (which: 'a' | 'b', t: number) =>
+      store.update((p) => {
+        const sm = p.slowmo;
+        const lo = p.trimStart;
+        const hi = p.trimEnd;
+        if (which === 'a') sm.start = Math.max(lo, Math.min(t, Math.min(hi, sm.end) - 0.1));
+        else sm.end = Math.min(hi, Math.max(t, Math.max(lo, sm.start) + 0.1));
+      }, 'slowmo');
+    const dragSlow = (el: HTMLElement, which: 'a' | 'b') => {
+      el.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        el.setPointerCapture(e.pointerId);
+        el.classList.add('is-drag');
+        this.preview.pause();
+        const tr = this.track.getBoundingClientRect();
+        const move = (ev: PointerEvent) => {
+          setSlow(which, this.t(ev.clientX - tr.left));
+          const sm = store.get().slowmo;
+          this.preview.seek(which === 'a' ? sm.start : sm.end - 0.05);
+        };
+        const up = () => {
+          el.classList.remove('is-drag');
+          el.removeEventListener('pointermove', move);
+          el.removeEventListener('pointerup', up);
+          el.removeEventListener('pointercancel', up);
+        };
+        el.addEventListener('pointermove', move);
+        el.addEventListener('pointerup', up);
+        el.addEventListener('pointercancel', up);
+      });
+      el.addEventListener('keydown', (e) => {
+        const dir = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+        if (!dir) return;
+        e.preventDefault();
+        const sm = store.get().slowmo;
+        setSlow(which, (which === 'a' ? sm.start : sm.end) + dir * (e.shiftKey ? 1 : 0.1));
+      });
+    };
+    dragSlow(this.slowA, 'a');
+    dragSlow(this.slowB, 'b');
 
     // Skrubbning + nyp-zoom på spåret
     const pts = new Map<number, number>();

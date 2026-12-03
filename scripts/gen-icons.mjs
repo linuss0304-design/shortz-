@@ -1,38 +1,38 @@
-// Genererar PWA-ikonerna (SVG → PNG) med Playwright/Chromium. Körs lokalt: `npm run icons`.
+// Genererar PWA-ikonerna för LI3 (SVG → PNG) med Playwright/Chromium. Körs lokalt: `npm run icons`.
+// Bokstäverna är ritade som SVG-banor (neonrör), så ikonen beror inte på något typsnitt.
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
+// "LI3" i en 512-ruta: höjd 200, baslinje y=356
+const LETTERS = [
+  'M86 156 V356 H184', // L
+  'M250 156 V356', // I
+  'M300 160 H416 L350 246 C 404 240 432 270 432 304 C 432 340 404 360 366 360 C 340 360 316 352 298 334', // 3
+].join(' ');
+
 function iconSvg({ maskable = false } = {}) {
-  // maskable: utfallande bakgrund + innehåll inom 80 % säker zon
-  const s = maskable ? 0.72 : 0.9;
+  const s = maskable ? 0.78 : 0.92; // maskable: innehåll inom säker zon
   const rx = maskable ? 0 : 112;
-  const stripes = [0, 1, 2, 3, 4]
-    .map((i) => `<rect x="-200" y="${8 + i * 26 + i * i * 2}" width="400" height="${6 + i * 3}" fill="#0b0418"/>`)
-    .join('');
-  const grid = [0, 1, 2, 3, 4, 5]
-    .map((i) => `<line x1="${-260 + i * 104}" y1="70" x2="${-520 + i * 208}" y2="240" />`)
-    .join('') + [0, 1, 2, 3].map((i) => `<line x1="-400" y1="${86 + i * i * 14 + i * 16}" x2="400" y2="${86 + i * i * 14 + i * 16}"/>`).join('');
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a0a52"/><stop offset="0.55" stop-color="#12052a"/><stop offset="1" stop-color="#07020f"/></linearGradient>
-    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe066"/><stop offset="0.35" stop-color="#ffb800"/><stop offset="0.75" stop-color="#ff2a85"/><stop offset="1" stop-color="#7b2cff"/></linearGradient>
-    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <clipPath id="sunclip"><circle cx="0" cy="0" r="150"/></clipPath>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14" result="b1"/>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="5" result="b2"/>
+      <feMerge><feMergeNode in="b1"/><feMergeNode in="b1"/><feMergeNode in="b2"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
     <clipPath id="tile"><rect width="512" height="512" rx="${rx}"/></clipPath>
   </defs>
-  <rect width="512" height="512" rx="${rx}" fill="url(#bg)"/>
-  <g clip-path="url(#tile)"><g transform="translate(256 262) scale(${s})">
-    <g transform="translate(0 -40)">
-      <circle r="150" fill="url(#sun)" filter="url(#glow)"/>
-      <g clip-path="url(#sunclip)">${stripes}</g>
+  <rect width="512" height="512" rx="${rx}" fill="#000"/>
+  <g clip-path="url(#tile)">
+    <g transform="translate(256 258) scale(${s}) translate(-262 -258)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="${LETTERS}" stroke="#ff1a3c" stroke-width="34" filter="url(#glow)"/>
+      <path d="${LETTERS}" stroke="#ff2a4b" stroke-width="26"/>
+      <path d="${LETTERS}" stroke="#ffb3bf" stroke-width="8" opacity="0.9"/>
     </g>
-    <g stroke="#00f0ff" stroke-width="4" opacity="0.85" filter="url(#glow)">${grid}</g>
-    <rect x="-82" y="-150" width="164" height="292" rx="26" fill="none" stroke="#00f0ff" stroke-width="14" filter="url(#glow)"/>
-    <path d="M-30 -48 L52 0 L-30 48 Z" fill="#fff" stroke="#fff" stroke-width="10" stroke-linejoin="round" filter="url(#glow)"/>
-  </g></g>
-  ${maskable ? '' : `<rect x="10" y="10" width="492" height="492" rx="104" fill="none" stroke="#ff2a85" stroke-width="8" opacity="0.9" filter="url(#glow)"/>`}
+  </g>
+  ${maskable ? '' : `<rect x="8" y="8" width="496" height="496" rx="106" fill="none" stroke="#5a0614" stroke-width="4"/>`}
 </svg>`;
 }
 

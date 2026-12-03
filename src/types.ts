@@ -95,6 +95,21 @@ export interface ExportSettings {
   fps: 30 | 60;
   quality: 'standard' | 'high';
   engine: 'auto' | 'recorder';
+  /** "Förbättra kvalitet": skärpa/klarhet/kontrast + högre bitrate */
+  enhance: boolean;
+  /** Starta nedladdningen direkt när exporten är klar */
+  autoSave: boolean;
+}
+
+export interface SlowMoSettings {
+  enabled: boolean;
+  speed: 0.5 | 0.25;
+  mode: 'all' | 'range';
+  /** Källtid (sek) för valt intervall */
+  start: number;
+  end: number;
+  /** Spelljud under slow-motion: sänkt tonhöjd (varispeed) eller tyst */
+  audio: 'pitch' | 'mute';
 }
 
 export interface Project {
@@ -111,6 +126,7 @@ export interface Project {
   subtitles: Subtitle[];
   subStyle: SubtitleStyle;
   markers: Marker[];
+  slowmo: SlowMoSettings;
   exportSettings: ExportSettings;
 }
 
@@ -124,6 +140,8 @@ export interface RenderSpec {
   subStyle: SubtitleStyle;
   trimStart: number;
   trimEnd: number;
+  slowmo: SlowMoSettings;
+  enhance: boolean;
 }
 
 export interface AudioSpec {
@@ -132,6 +150,7 @@ export interface AudioSpec {
   gameVolume: number;
   ranges: RadioRange[];
   musicVolume: number;
+  slowmo: SlowMoSettings;
 }
 
 export const OUT_W = 1080;

@@ -122,7 +122,7 @@ export function textPanel(app: AppCtx): Panel {
           { class: 'list-item' },
           h('div', { class: 'list-item-head' },
             h('span', { class: 'badge' }, `#${i + 1}`),
-            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(s.start + 0.01) }, `▶ ${fmtTime(s.start - p.trimStart)}`),
+            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(s.start + 0.01) }, `▶ ${fmtTime(store.timeMap().toOutput(s.start))}`),
             h('button', { type: 'button', class: 'icon-btn danger', 'aria-label': 'Ta bort undertext', onclick: () => {
               upd((q) => (q.subtitles = q.subtitles.filter((x) => x.id !== s.id)), 'subs');
               renderSubs();
@@ -184,7 +184,7 @@ export function textPanel(app: AppCtx): Panel {
     styleBtns.forEach((b, i) => b.setAttribute('aria-pressed', String(STYLES[i].id === hk.style)));
     stars.el.classList.toggle('hidden', hk.style !== 'wanted');
     if (reason === 'media' || reason === 'init') renderSubs();
-    if (reason === 'trim' && !subList.contains(document.activeElement)) renderSubs();
+    if ((reason === 'trim' || reason === 'slowmo') && !subList.contains(document.activeElement)) renderSubs();
   }
 
   return { el: h('div', { class: 'panel-stack' }, hookCard, subCard, subStyleCard), refresh };

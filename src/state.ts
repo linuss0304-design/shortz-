@@ -1,4 +1,5 @@
 import type { Project, RenderSpec, AudioSpec, MediaInfo, View } from './types';
+import { TimeMap } from './core/timemap';
 import { MAX_SHORT } from './types';
 import { defaultViews } from './core/geometry';
 
@@ -21,7 +22,8 @@ function defaultProject(): Project {
     subtitles: [],
     subStyle: { y: 1380, size: 88, accent: 'pink', karaoke: true, uppercase: true },
     markers: [],
-    exportSettings: { fps: 30, quality: 'standard', engine: 'auto' },
+    slowmo: { enabled: false, speed: 0.5, mode: 'range', start: 0, end: 0, audio: 'pitch' },
+    exportSettings: { fps: 30, quality: 'standard', engine: 'auto', enhance: false, autoSave: true },
   };
 }
 
@@ -95,7 +97,14 @@ class Store {
     p.ranges = [];
     p.markers = [];
     p.subtitles = [];
+    p.slowmo = { ...p.slowmo, enabled: false, start: 0, end: Math.min(2, p.trimEnd) };
     this.emit('media');
+  }
+
+  /** Aktuell tidsmappning källa ↔ utdata (slow-motion). */
+  timeMap(): TimeMap {
+    const p = this.p;
+    return new TimeMap(p.trimStart, p.trimEnd, p.slowmo);
   }
 
   setView(key: keyof Project['views'], v: View) {
@@ -105,7 +114,19 @@ class Store {
 
   /** Utan kopiering – för förhandsvisningens renderloop (läses bara). */
   liveSpec(): RenderSpec {
-    return this.p;
+    const p = this.p;
+    return {
+      mode: p.mode,
+      views: p.views,
+      blur: p.blur,
+      hook: p.hook,
+      subtitles: p.subtitles,
+      subStyle: p.subStyle,
+      trimStart: p.trimStart,
+      trimEnd: p.trimEnd,
+      slowmo: p.slowmo,
+      enhance: p.exportSettings.enhance,
+    };
   }
 
   renderSpec(): RenderSpec {
@@ -119,6 +140,8 @@ class Store {
       subStyle: p.subStyle,
       trimStart: p.trimStart,
       trimEnd: p.trimEnd,
+      slowmo: p.slowmo,
+      enhance: p.exportSettings.enhance,
     });
   }
 
@@ -130,6 +153,7 @@ class Store {
       gameVolume: p.gameVolume,
       ranges: p.ranges,
       musicVolume: p.music?.volume ?? 0,
+      slowmo: p.slowmo,
     });
   }
 }
