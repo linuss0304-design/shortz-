@@ -80,7 +80,7 @@ export function audioPanel(app: AppCtx): Panel {
           { class: `list-item${selected === r.id ? ' is-selected' : ''}`, 'data-id': r.id },
           h('div', { class: 'list-item-head' },
             h('span', { class: 'badge badge-radio' }, svgIcon(ICONS.radio, 'w-4 h-4'), `Radio #${i + 1}`),
-            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(r.start) }, `▶ ${fmtTime(r.start - store.get().trimStart)}`),
+            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(r.start) }, `▶ ${fmtTime(store.timeMap().toOutput(r.start))}`),
             h('button', { type: 'button', class: 'icon-btn danger', 'aria-label': 'Ta bort intervall', onclick: () => {
               store.update((q) => (q.ranges = q.ranges.filter((x) => x.id !== r.id)), 'ranges');
               renderRanges();
@@ -181,7 +181,7 @@ export function audioPanel(app: AppCtx): Panel {
       renderMusic();
     }
     // Tidskoder visas relativt klippstart → rita om när trimningen ändras
-    if (reason === 'trim' && !rangeList.contains(document.activeElement)) renderRanges();
+    if ((reason === 'trim' || reason === 'slowmo') && !rangeList.contains(document.activeElement)) renderRanges();
   }
 
   return { el: h('div', { class: 'panel-stack' }, card1, card2, card3), refresh };

@@ -2,7 +2,8 @@ import type { RenderSpec, AudioSpec, MusicSettings } from '../types';
 import { OUT_W, OUT_H } from '../types';
 import { Compositor } from '../core/compositor';
 import { radioGain } from '../core/audioMix';
-import { getAudioCtx } from '../core/audioCtx';
+import { getAudioCtx, disablePitchCorrection } from '../core/audioCtx';
+import { TimeMap } from '../core/timemap';
 import { loadFonts } from '../core/fonts';
 import { prepareMusic } from './musicPrep';
 import type { ExportJob, WorkerMsg } from './export.worker';
@@ -63,7 +64,8 @@ export class ExportSession {
 
   async runWebCodecs(onProgress: Progress): Promise<ExportResult> {
     const { req } = this;
-    const dur = req.audio.trimEnd - req.audio.trimStart;
+    // Musiken följer utdatatiden, som blir längre med slow-motion
+    const dur = new TimeMap(req.audio.trimStart, req.audio.trimEnd, req.spec.slowmo).duration;
     let music: ExportJob['music'] = null;
     if (req.musicFile && req.music) {
       onProgress(0, 'Förbereder musik…');
@@ -256,7 +258,7 @@ async function recordRealtime(
   const mimeType = pickRecorderMime();
   const rec = new MediaRecorder(stream, {
     ...(mimeType ? { mimeType } : {}),
-    videoBitsPerSecond: fps >= 60 ? 14_000_000 : 10_000_000,
+    videoBitsPerSecond: spec.enhance ? (fps >= 60 ? 24_000_000 : 18_000_000) : fps >= 60 ? 14_000_000 : 10_000_000,
     audioBitsPerSecond: 192_000,
   });
   const chunks: Blob[] = [];
@@ -270,19 +272,67 @@ async function recordRealtime(
     running = false;
   });
 
-  const dur = audio.trimEnd - audio.trimStart;
+  const map = new TimeMap(audio.trimStart, audio.trimEnd, spec.slowmo);
+  let drawSpec = spec;
+  const drawTimes: number[] = [];
+  let enhanceDropped = false;
+  const muteSlow = spec.slowmo.enabled && spec.slowmo.audio === 'mute';
+  /*
+   * Slow-motion i realtid: videoelementets hastighet följer samma mappning som WebCodecs-exporten.
+   * Bild och ljud kommer från samma element och glider därför aldrig isär, men hastighetsbytet måste
+   * ske nära gränsen – annars hamnar slow-mo-avsnittet förskjutet. Därför (1) en timer riktad exakt
+   * mot nästa gräns och (2) lookahead i ritloopen utifrån uppmätt tid per bildruta.
+   */
+  const boundaries = map.slow ? [map.slow.a, map.slow.b] : [];
+  let frameWall = 1 / 30; // uppmätt tid mellan ritningar (s), glidande medel
+  let lastWall = performance.now();
+  let rateTimer: ReturnType<typeof setTimeout> | undefined;
+  const syncRate = (lookahead: number) => {
+    const t = video.currentTime;
+    // byt redan nu om gränsen ligger närmare än halva nästa ritintervall
+    const tq = t + lookahead * video.playbackRate * 0.5;
+    const rate = map.rateAt(boundaries.some((x) => t < x && tq >= x) ? tq : t);
+    if (Math.abs(video.playbackRate - rate) > 1e-3) video.playbackRate = rate;
+    clearTimeout(rateTimer);
+    const next = boundaries.find((x) => x > t + 1e-3);
+    if (next !== undefined && running) {
+      const wall = (next - t) / video.playbackRate;
+      rateTimer = setTimeout(() => syncRate(0), Math.max(0, wall * 1000 - 4));
+    }
+  };
   const draw = () => {
     const t = video.currentTime;
-    kit.gameGain.gain.setTargetAtTime(audio.gameVolume * radioGain(audio.ranges, t), ac.currentTime, 0.01);
-    comp.drawFrame(ctx, W, H, { img: video, w: video.videoWidth, h: video.videoHeight }, spec, t);
-    onProgress(Math.min(0.99, (t - audio.trimStart) / dur), 'Spelar in i realtid (kompatibilitetsläge)…');
+    const now = performance.now();
+    frameWall = 0.8 * frameWall + 0.2 * Math.min(0.5, (now - lastWall) / 1000);
+    lastWall = now;
+    syncRate(frameWall);
+    const g = audio.gameVolume * radioGain(audio.ranges, t) * (muteSlow ? 1 - map.slowAmount(t) : 1);
+    kit.gameGain.gain.setTargetAtTime(g, ac.currentTime, 0.01);
+    const d0 = performance.now();
+    comp.drawFrame(ctx, W, H, { img: video, w: video.videoWidth, h: video.videoHeight }, drawSpec, t);
+    // Realtidsinspelning: hinner enheten inte med förbättringen tappas bildrutor. Mät bildrutorna
+    // 5–14 (efter uppvärmning) och stäng av förbättringen om medianen klart överskrider budgeten.
+    if (drawSpec.enhance && drawTimes.length < 15) {
+      drawTimes.push(performance.now() - d0);
+      if (drawTimes.length === 15) {
+        const m = drawTimes.slice(5).sort((x, y) => x - y)[5];
+        if (m > 1000 / fps) {
+          drawSpec = { ...drawSpec, enhance: false };
+          enhanceDropped = true;
+        }
+      }
+    }
+    onProgress(Math.min(0.99, map.toOutput(t) / map.duration), 'Spelar in i realtid (kompatibilitetsläge)…');
     if (t >= audio.trimEnd || video.ended) running = false;
   };
 
+  disablePitchCorrection(video);
+  video.playbackRate = map.rateAt(audio.trimStart);
   rec.start(500);
   await video.play();
   if (music) await music.play().catch(() => {});
-  const vfc = 'requestVideoFrameCallback' in video;
+  // Vid slow-motion kommer nya videobildrutor glesare – rita med rAF så att overlays animeras mjukt
+  const vfc = 'requestVideoFrameCallback' in video && !map.slow;
   await new Promise<void>((resolve) => {
     const loop = () => {
       if (!running) return resolve();
@@ -301,6 +351,7 @@ async function recordRealtime(
       }
     }, 250);
   });
+  clearTimeout(rateTimer);
   video.pause();
   music?.pause();
   rec.stop();
@@ -315,6 +366,8 @@ async function recordRealtime(
     method: 'mediarecorder',
     width: W,
     height: H,
-    note: ext === 'mp4' ? 'MediaRecorder (MP4)' : 'MediaRecorder (WebM – enheten saknar MP4-inspelning)',
+    note:
+      (ext === 'mp4' ? 'MediaRecorder (MP4)' : 'MediaRecorder (WebM – enheten saknar MP4-inspelning)') +
+      (enhanceDropped ? ' · skärpning avstängd (enheten hann inte i realtid, hög bitrate behölls)' : ''),
   };
 }

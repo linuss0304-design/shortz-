@@ -3,6 +3,7 @@ import { OUT_W, OUT_H } from '../types';
 import { placement, regionsFor, clamp, type Rect } from './geometry';
 import { makeCanvas, ctx2d, type AnyCanvas, type Ctx2D } from './canvas';
 import { FONT_DISPLAY, FONT_HEAVY } from './fonts';
+import { TimeMap } from './timemap';
 
 export const NEON_PINK = '#ff2a85';
 export const NEON_CYAN = '#00f0ff';
@@ -43,14 +44,119 @@ class BlurCache {
   }
 }
 
+/**
+ * "Förbättra kvalitet": balanserad skärpa + klarhet + kontrast/färgdjup.
+ *
+ * Ingen ctx.filter och ingen getImageData (saknas/är långsamt i Safari och i workers). Istället
+ * byggs en high-pass-bild med blandningslägen:  hp = ½·orig + ½·(1 − blur) = 0.5 + (orig − blur)/2,
+ * som sedan läggs på med 'overlay' (klassisk high-pass-skärpning ≈ unsharp mask):
+ *   overlay(b, 0.5 + d/2) = b + d·b (b < 0.5) resp. b + d·(1 − b) (b ≥ 0.5)
+ * Två radier: fin (≈ 1,5 px → skärpa) och grov (≈ 12 px → "clarity"/lokal kontrast).
+ * Kontrast/färgdjup: bilden läggs på sig själv med 'soft-light' (S-kurva som även ökar mättnaden).
+ */
+class Enhancer {
+  private copy: AnyCanvas | null = null;
+  private copyCtx: Ctx2D | null = null;
+  private hp: AnyCanvas | null = null;
+  private hpCtx: Ctx2D | null = null;
+  private half: AnyCanvas | null = null;
+  private halfCtx: Ctx2D | null = null;
+  private halfHp: AnyCanvas | null = null;
+  private halfHpCtx: Ctx2D | null = null;
+  private small = new Map<string, { c: AnyCanvas; x: Ctx2D }>();
+
+  private ensure(W: number, H: number) {
+    if (!this.copy || this.copy.width !== W || this.copy.height !== H) {
+      this.copy = makeCanvas(W, H);
+      this.copyCtx = ctx2d(this.copy);
+      this.hp = makeCanvas(W, H);
+      this.hpCtx = ctx2d(this.hp);
+      const hw = Math.max(2, Math.round(W / 2));
+      const hh = Math.max(2, Math.round(H / 2));
+      this.half = makeCanvas(hw, hh);
+      this.halfCtx = ctx2d(this.half);
+      this.halfHp = makeCanvas(hw, hh);
+      this.halfHpCtx = ctx2d(this.halfHp);
+      this.small.clear();
+    }
+  }
+
+  private smallFor(w: number, h: number) {
+    const key = `${w}x${h}`;
+    let e = this.small.get(key);
+    if (!e) {
+      const c = makeCanvas(w, h);
+      e = { c, x: ctx2d(c) };
+      this.small.set(key, e);
+    }
+    return e;
+  }
+
+  /**
+   * High-pass av `src` (storlek W×H) med oskärperadie ≈ div px, skriven till `hp`:
+   * hp = ½·src + ½·(1 − blur). Inverteringen görs på den lilla canvasen (billigt),
+   * så att bara två helbildsoperationer krävs.
+   */
+  private buildHighPass(src: AnyCanvas, hp: Ctx2D, W: number, H: number, div: number) {
+    const s = this.smallFor(Math.max(2, Math.round(W / div)), Math.max(2, Math.round(H / div)));
+    s.x.globalCompositeOperation = 'source-over';
+    s.x.imageSmoothingEnabled = true;
+    s.x.imageSmoothingQuality = 'high';
+    s.x.drawImage(src, 0, 0, s.c.width, s.c.height);
+    s.x.globalCompositeOperation = 'difference';
+    s.x.fillStyle = '#fff';
+    s.x.fillRect(0, 0, s.c.width, s.c.height); // 1 − blur (liten canvas)
+    s.x.globalCompositeOperation = 'source-over';
+    hp.globalCompositeOperation = 'source-over';
+    hp.globalAlpha = 1;
+    hp.imageSmoothingEnabled = true;
+    hp.imageSmoothingQuality = 'high';
+    hp.drawImage(s.c, 0, 0, W, H);
+    hp.globalAlpha = 0.5;
+    hp.drawImage(src, 0, 0, W, H);
+    hp.globalAlpha = 1;
+  }
+
+  apply(ctx: Ctx2D, W: number, H: number) {
+    this.ensure(W, H);
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    this.copyCtx!.globalCompositeOperation = 'source-over';
+    this.copyCtx!.globalAlpha = 1;
+    this.copyCtx!.drawImage(ctx.canvas, 0, 0);
+    // Radierna skalar med upplösningen, så förhandsvisningen motsvarar exporten
+    // 1) Skärpa: fin high-pass (≈ 2 px vid 1080 bred) i full upplösning
+    this.buildHighPass(this.copy!, this.hpCtx!, W, H, Math.max(2, W / 540));
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.globalAlpha = 0.75;
+    ctx.drawImage(this.hp!, 0, 0);
+    // 2) Clarity: grov high-pass (≈ 24 px) räknad i halv upplösning – innehåller inga fina detaljer ändå
+    const hw = this.half!.width;
+    const hh = this.half!.height;
+    this.halfCtx!.imageSmoothingEnabled = true;
+    this.halfCtx!.drawImage(this.copy!, 0, 0, hw, hh);
+    this.buildHighPass(this.half!, this.halfHpCtx!, hw, hh, Math.max(4, hw / 45));
+    ctx.globalAlpha = 0.3;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.halfHp!, 0, 0, W, H);
+    // 3) Kontrast + färgdjup (S-kurva via soft-light av bilden på sig själv)
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.globalAlpha = 0.45;
+    ctx.drawImage(this.copy!, 0, 0);
+    ctx.restore();
+  }
+}
+
 export class Compositor {
   private blur = new BlurCache();
+  private enhancer = new Enhancer();
 
   /**
    * Ritar en komplett 9:16-bildruta. ctx kan ha valfri upplösning – allt ritas i 1080x1920-koordinater.
    * @param tSrc källtid (sek) – används för undertexter/radiomarkering
+   * @param tOut utdatatid (sek, 0 = exportens början). Beräknas via slow-motion-mappningen om den utelämnas.
    */
-  drawFrame(ctx: Ctx2D, W: number, H: number, src: FrameSource | null, spec: RenderSpec, tSrc: number) {
+  drawFrame(ctx: Ctx2D, W: number, H: number, src: FrameSource | null, spec: RenderSpec, tSrc: number, tOut?: number) {
     ctx.setTransform(W / OUT_W, 0, 0, H / OUT_H, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
@@ -71,11 +177,14 @@ export class Compositor {
         }
       }
       if (spec.mode === 'split') splitDivider(ctx);
+      if (spec.enhance) this.enhancer.apply(ctx, W, H);
+      ctx.setTransform(W / OUT_W, 0, 0, H / OUT_H, 0, 0);
     }
 
-    const tOut = tSrc - spec.trimStart;
-    const clipDur = Math.max(0.01, spec.trimEnd - spec.trimStart);
-    const hookState = hookTiming(spec.hook, tOut, clipDur);
+    const map = new TimeMap(spec.trimStart, spec.trimEnd, spec.slowmo);
+    const outT = tOut ?? map.toOutput(tSrc);
+    const clipDur = Math.max(0.01, map.duration);
+    const hookState = hookTiming(spec.hook, outT, clipDur);
     if (hookState && (spec.hook.style === 'wasted' || spec.hook.style === 'busted')) {
       desaturate(ctx, hookState.inP * hookState.outP, spec.hook.style);
     }

@@ -3,10 +3,18 @@ import { fmtTime, parseTime } from '../core/format';
 import { h, svgIcon, ICONS } from './dom';
 
 /**
- * Tidskodsfält som visar tid relativt klippets start (det tittaren ser i sin Short),
- * men lagrar källtid. Knappen sätter värdet från spelhuvudet.
+ * Tidskodsfält. Lagrar alltid källtid men visar:
+ *  - 'output': tid i den färdiga Shorten (tar hänsyn till trim och slow-motion) – det tittaren ser
+ *  - 'source': tid relativt klippstart i originalklippet
+ * Knappen sätter värdet från spelhuvudet.
  */
-export function timeField(label: string, get: () => number, set: (abs: number) => void, playhead: () => number) {
+export function timeField(
+  label: string,
+  get: () => number,
+  set: (abs: number) => void,
+  playhead: () => number,
+  space: 'output' | 'source' = 'output',
+) {
   const input = h('input', {
     type: 'text',
     inputmode: 'decimal',
@@ -15,12 +23,14 @@ export function timeField(label: string, get: () => number, set: (abs: number) =
     autocomplete: 'off',
     spellcheck: false,
   });
+  const toShown = (abs: number) => (space === 'output' ? store.timeMap().toOutput(abs) : abs - store.get().trimStart);
+  const fromShown = (v: number) => (space === 'output' ? store.timeMap().toSource(v) : v + store.get().trimStart);
   const sync = () => {
-    if (document.activeElement !== input) input.value = fmtTime(get() - store.get().trimStart);
+    if (document.activeElement !== input) input.value = fmtTime(toShown(get()));
   };
   input.addEventListener('change', () => {
     const v = parseTime(input.value);
-    if (v !== null) set(v + store.get().trimStart);
+    if (v !== null) set(fromShown(v));
     sync();
   });
   const btn = h(
