@@ -8,6 +8,84 @@ import { MARKER_META } from '../timeline';
 import type { AppCtx, Panel } from '../ctx';
 
 export function clipPanel(app: AppCtx): Panel {
+  /* ---------------- Klipp i sekvensen ---------------- */
+  const clipList = h('ol', { class: 'clip-list', 'aria-label': 'Klipp i din Short' });
+  const seqInfo = h('p', { class: 'hint tabular-nums' });
+
+  /** Liten miniatyr (kopia – en canvas kan bara finnas på ett ställe i DOM:en) */
+  function clipThumb(id: string) {
+    const c = h('canvas', { class: 'clip-thumb', width: 48, height: 64, 'aria-hidden': 'true' });
+    const th = store.thumbs(id);
+    const t = th[Math.floor(th.length / 2)] ?? th[0];
+    if (t) {
+      const x = c.getContext('2d')!;
+      const s = Math.max(48 / t.img.width, 64 / t.img.height);
+      x.drawImage(t.img, (48 - t.img.width * s) / 2, (64 - t.img.height * s) / 2, t.img.width * s, t.img.height * s);
+    }
+    return c;
+  }
+
+  function renderClips() {
+    const clips = store.clips;
+    const seq = store.sequence();
+    const act = store.get().active;
+    clipList.replaceChildren(
+      ...clips.map((c, i) => {
+        const len = c.trimEnd - c.trimStart;
+        const out = seq.maps[i].duration;
+        const select = () => {
+          if (i !== store.get().active) store.setActive(i);
+          app.preview.seek(store.get().trimStart);
+        };
+        return h(
+          'li',
+          { class: `clip-row${i === act ? ' is-active' : ''}`, 'aria-current': i === act ? 'true' : 'false' },
+          h('button', { type: 'button', class: 'clip-pick', onclick: select, 'aria-label': `Välj klipp ${i + 1}: ${c.media.name}` },
+            clipThumb(c.id),
+            h('span', { class: 'clip-num' }, String(i + 1)),
+            h('span', { class: 'clip-meta' },
+              h('span', { class: 'clip-name' }, c.media.name),
+              h('span', { class: 'clip-len tabular-nums' },
+                `${len.toFixed(1)} s${Math.abs(out - len) > 0.05 ? ` → ${out.toFixed(1)} s 🐢` : ''} · ${{ crop: 'Crop', blur: 'Blur-Fill', split: 'Split' }[c.mode]}`))),
+          h('div', { class: 'clip-actions' },
+            h('button', { type: 'button', class: 'icon-btn sm', 'aria-label': `Flytta klipp ${i + 1} upp`, disabled: i === 0, onclick: () => store.moveClip(c.id, -1) }, '↑'),
+            h('button', { type: 'button', class: 'icon-btn sm', 'aria-label': `Flytta klipp ${i + 1} ned`, disabled: i === clips.length - 1, onclick: () => store.moveClip(c.id, 1) }, '↓'),
+            h('button', { type: 'button', class: 'icon-btn sm danger', 'aria-label': `Ta bort klipp ${i + 1}`, onclick: () => {
+              if (clips.length === 1 && !confirm('Ta bort det sista klippet?')) return;
+              app.preview.pause();
+              store.removeClip(c.id);
+              toast(`Klipp ${i + 1} borttaget`);
+            } }, svgIcon(ICONS.trash, 'w-4 h-4'))),
+        );
+      }),
+    );
+    const total = seq.duration;
+    seqInfo.textContent = `${clips.length} klipp · totalt ${total.toFixed(1)} s${total > MAX_SHORT ? ' ⚠️ längre än 60 s – trimma klippen' : ''}. Klippen spelas i följd utan paus och exporteras till en MP4.`;
+    seqInfo.classList.toggle('warn', total > MAX_SHORT);
+  }
+
+  const seqCard = section(
+    'Klipp i din Short',
+    clipList,
+    seqInfo,
+    h('div', { class: 'btn-pair' },
+      h('button', { type: 'button', class: 'btn-neon', onclick: () => app.pickVideo('add') }, svgIcon(ICONS.plus, 'w-5 h-5'), 'Lägg till klipp'),
+      h('button', { type: 'button', class: 'btn-ghost', onclick: () => {
+        app.preview.pause();
+        store.trimAllTo(3);
+        app.preview.seek(store.get().trimStart);
+        toast(`✂️ Alla klipp trimmade till 3 s · totalt ${store.sequence().duration.toFixed(1)} s`, 'ok');
+      } }, '✂️ Trimma alla till 3 sek')),
+  );
+
+  // Uppdatera miniatyren i listan när klippets bilder kommit (gles uppdatering)
+  let thumbTimer = 0;
+  store.on((_p, reason) => {
+    if (reason !== 'thumbs' && reason !== 'thumbs-other') return;
+    clearTimeout(thumbTimer);
+    thumbTimer = window.setTimeout(renderClips, 250);
+  });
+
   const infoGrid = h('dl', { class: 'info-grid' });
   const startLbl = h('strong', { class: 'tabular-nums' });
   const endLbl = h('strong', { class: 'tabular-nums' });
@@ -48,8 +126,9 @@ export function clipPanel(app: AppCtx): Panel {
       if (p.trimEnd - p.trimStart < len) p.trimStart = Math.max(0, p.trimEnd - len);
     }, 'trim');
 
+  const trimTitle = h('span');
   const trimCard = section(
-    'Trimma klippet',
+    trimTitle,
     h('p', { class: 'hint' }, 'Dra handtagen på tidslinjen eller använd knapparna. Max 60 s för Shorts.'),
     h(
       'div',
@@ -88,7 +167,8 @@ export function clipPanel(app: AppCtx): Panel {
 
   async function runFind() {
     const p = store.get();
-    if (!store.file || !p.media || busy) return;
+    const clipId = store.activeClip()?.id;
+    if (!store.file || !p.media || !clipId || busy) return;
     busy = true;
     findBtn.disabled = true;
     progWrap.classList.remove('hidden');
@@ -99,8 +179,7 @@ export function clipPanel(app: AppCtx): Panel {
         progBar.style.width = `${Math.round(pr * 100)}%`;
         progText.textContent = `${label} ${Math.round(pr * 100)} %`;
       });
-      store.energy = res.energy;
-      store.update((q) => (q.markers = res.markers), 'markers');
+      store.setAnalysis(clipId, res.energy, res.markers);
       const secs = ((performance.now() - t0) / 1000).toFixed(1);
       progText.textContent = res.markers.length
         ? `${res.markers.length} höjdpunkter hittade på ${secs} s (${res.method === 'webcodecs' ? 'strömmande WebCodecs' : 'Web Audio API'}). Tryck på en markör.`
@@ -280,7 +359,8 @@ export function clipPanel(app: AppCtx): Panel {
     } Tips: klipp inspelade i 60 fps eller mer blir mjukast i slow-motion.`;
   }
 
-  const slowCard = section('Slow-motion', slowOn.el, slowBody);
+  const slowTitle = h('span');
+  const slowCard = section(slowTitle, slowOn.el, slowBody);
 
   app.timeline.onMarkerTap = (m) => {
     app.showTab('clip');
@@ -300,14 +380,17 @@ export function clipPanel(app: AppCtx): Panel {
   const infoCard = section(
     'Klippinfo',
     infoGrid,
-    h('button', { type: 'button', class: 'btn-ghost w-full', onclick: () => app.pickVideo() }, svgIcon(ICONS.film, 'w-5 h-5'), 'Byt klipp'),
+    h('button', { type: 'button', class: 'btn-ghost w-full', onclick: () => app.pickVideo('replace') }, svgIcon(ICONS.film, 'w-5 h-5'), 'Ersätt detta klipp'),
   );
 
   function refresh(reason: string) {
     const p = store.get();
     const m = p.media;
-    if (!m) return;
-    if (reason === 'media') {
+    if (!m) {
+      clipList.replaceChildren();
+      return;
+    }
+    if (reason === 'media' || reason === 'init') {
       markerDetail.classList.add('hidden');
       progText.classList.add('hidden');
       const rows: [string, string][] = [
@@ -321,6 +404,10 @@ export function clipPanel(app: AppCtx): Panel {
       ];
       infoGrid.replaceChildren(...rows.flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
     }
+    const n = store.clips.length;
+    trimTitle.textContent = n > 1 ? `Trimma klipp ${p.active + 1} av ${n}` : 'Trimma klippet';
+    slowTitle.textContent = n > 1 ? `Slow-motion · klipp ${p.active + 1}` : 'Slow-motion';
+    if (reason !== 'markers') renderClips();
     startLbl.textContent = fmtTime(p.trimStart);
     endLbl.textContent = fmtTime(p.trimEnd);
     lenLbl.textContent = `${(p.trimEnd - p.trimStart).toFixed(1)} s`;
@@ -328,5 +415,5 @@ export function clipPanel(app: AppCtx): Panel {
     if (reason === 'markers' || reason === 'media') renderMarkers();
   }
 
-  return { el: h('div', { class: 'panel-stack' }, trimCard, slowCard, hlCard, infoCard), refresh };
+  return { el: h('div', { class: 'panel-stack' }, seqCard, trimCard, slowCard, hlCard, infoCard), refresh };
 }

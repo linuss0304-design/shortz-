@@ -90,3 +90,52 @@ export class TimeMap {
 export function timeMapFor(spec: { trimStart: number; trimEnd: number; slowmo?: SlowMoSettings | null }): TimeMap {
   return new TimeMap(spec.trimStart, spec.trimEnd, spec.slowmo);
 }
+
+/**
+ * Flera klipp efter varandra. Varje klipp har sin egen TimeMap (trim + slow-motion);
+ * klipp k börjar på utdatatid offsets[k]. Används av förhandsvisning, export och ljudmix.
+ */
+export class Sequence {
+  readonly maps: TimeMap[];
+  readonly offsets: number[];
+  readonly duration: number;
+
+  constructor(clips: readonly { trimStart: number; trimEnd: number; slowmo?: SlowMoSettings | null }[]) {
+    this.maps = clips.map((c) => new TimeMap(c.trimStart, c.trimEnd, c.slowmo));
+    this.offsets = [];
+    let o = 0;
+    for (const m of this.maps) {
+      this.offsets.push(o);
+      o += m.duration;
+    }
+    this.duration = o;
+  }
+
+  get length() {
+    return this.maps.length;
+  }
+
+  /** Källtid i klipp i → utdatatid i hela sekvensen. */
+  toGlobal(i: number, tSrc: number): number {
+    if (!this.maps[i]) return 0;
+    return this.offsets[i] + this.maps[i].toOutput(tSrc);
+  }
+
+  /** Vilket klipp som syns vid utdatatid o (sista klippet för o ≥ duration). */
+  indexAt(o: number, hint = 0): number {
+    const n = this.maps.length;
+    if (!n) return -1;
+    let i = Math.max(0, Math.min(n - 1, hint));
+    while (i > 0 && o < this.offsets[i]) i--;
+    while (i < n - 1 && o >= this.offsets[i + 1]) i++;
+    return i;
+  }
+
+  /** Utdatatid → klipp + källtid i klippet. */
+  locate(o: number, hint = 0): { i: number; local: number; tSrc: number } {
+    const i = this.indexAt(o, hint);
+    const local = o - this.offsets[i];
+    const m = this.maps[i];
+    return { i, local, tSrc: Math.min(m.t1, m.toSource(local)) };
+  }
+}

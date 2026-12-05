@@ -6,7 +6,8 @@ export type TabId = 'clip' | 'crop' | 'audio' | 'text' | 'export';
 export interface AppCtx {
   preview: Preview;
   timeline: Timeline;
-  pickVideo(): void;
+  /** Öppnar filväljaren: lägga till klipp (flera) eller ersätta det aktiva klippet */
+  pickVideo(mode?: 'add' | 'replace'): void;
   showTab(id: TabId): void;
 }
 

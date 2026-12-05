@@ -1,7 +1,8 @@
 import { store } from '../../state';
 import type { CropMode, ViewKey } from '../../types';
 import { zoomLimits, regionsFor, normalizeView } from '../../core/geometry';
-import { h, svgIcon, ICONS, section, slider, toggle } from '../dom';
+import { h, svgIcon, ICONS, section, slider, toggle, segmented, toast } from '../dom';
+import type { FrameStrength } from '../../types';
 import type { AppCtx, Panel } from '../ctx';
 
 const MODES: { id: CropMode; title: string; desc: string; art: string }[] = [
@@ -20,7 +21,7 @@ const MODES: { id: CropMode; title: string; desc: string; art: string }[] = [
   {
     id: 'split',
     title: 'Action Split',
-    desc: 'Inzoomad action överst, översikt/HUD nederst.',
+    desc: 'Två bilder kant i kant: inzoomad action överst, översikt nederst.',
     art: '<rect x="1" y="1" width="22" height="18.5" rx="3" class="a-fill"/><rect x="1" y="20.5" width="22" height="18.5" rx="3" class="a-fill2"/>',
   },
 ];
@@ -94,8 +95,48 @@ export function cropPanel(app: AppCtx): Panel {
 
   const safe = toggle('Visa Shorts säkra zon', false, (v) => app.preview.setSafeZone(v));
 
+  /* ---------------- Neonröd ram (valfri, av som standard) ---------------- */
+  const fr = () => store.get().frame;
+  const frameStrength = segmented<FrameStrength>(
+    [
+      { value: 'thin', label: 'Tunn' },
+      { value: 'medium', label: 'Mellan' },
+      { value: 'strong', label: 'Kraftig' },
+    ],
+    fr().strength,
+    (v) => store.update((p) => (p.frame.strength = v), 'frame'),
+  );
+  const frameStrengthRow = h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Styrka'), frameStrength.el);
+  const frameBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'frame-btn',
+      'aria-pressed': 'false',
+      onclick: () => {
+        store.update((p) => (p.frame.enabled = !p.frame.enabled), 'frame');
+        syncFrame();
+        toast(fr().enabled ? 'Neonröd ram: PÅ' : 'Neonröd ram: AV – klippet är rent');
+      },
+    },
+    h('span', { class: 'frame-swatch', 'aria-hidden': 'true' }),
+    h('span', { class: 'enhance-text' }, h('strong', null, 'Neonröd ram'), h('small', null, 'Ram runt hela videon · syns i förhandsvisning och export')),
+    h('span', { class: 'enhance-state' }),
+  );
+  function syncFrame() {
+    const f = fr();
+    frameBtn.setAttribute('aria-pressed', String(f.enabled));
+    (frameBtn.lastChild as HTMLElement).textContent = f.enabled ? 'PÅ' : 'AV';
+    frameStrength.set(f.strength);
+    frameStrengthRow.classList.toggle('hidden', !f.enabled);
+  }
+  syncFrame();
+  const frameCard = section('Ram', frameBtn, frameStrengthRow);
+
+  const perClipHint = h('p', { class: 'hint hidden' });
   const modeCard = section(
     'Beskärningsläge',
+    perClipHint,
     h('div', { class: 'mode-grid' }, cards.map((c) => c.b)),
     h('p', { class: 'hint' }, '☝️ Dra i förhandsvisningen för att panorera · 🤏 nyp för att zooma · dubbeltryck för att återställa.'),
   );
@@ -109,6 +150,10 @@ export function cropPanel(app: AppCtx): Panel {
 
   function refresh(reason: string) {
     const p = store.get();
+    const n = store.clips.length;
+    perClipHint.classList.toggle('hidden', n < 2);
+    perClipHint.textContent = `Gäller klipp ${p.active + 1} av ${n} – varje klipp har egen beskärning. Välj klipp i fliken Klipp.`;
+    syncFrame();
     cards.forEach((c) => c.b.setAttribute('aria-pressed', String(c.id === p.mode)));
     blurBox.classList.toggle('hidden', p.mode === 'crop');
     if (reason === 'mode' || reason === 'media' || reason === 'init' || sliders.size === 0) buildZoom();
@@ -121,5 +166,5 @@ export function cropPanel(app: AppCtx): Panel {
     if (reason === 'view') for (const [k, s] of sliders) s.set(store.get().views[k].zoom);
   });
 
-  return { el: h('div', { class: 'panel-stack' }, modeCard, adjustCard), refresh };
+  return { el: h('div', { class: 'panel-stack' }, modeCard, adjustCard, frameCard), refresh };
 }

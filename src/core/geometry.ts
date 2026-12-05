@@ -44,7 +44,8 @@ export function zoomLimits(key: ViewKey, srcW: number, srcH: number): [number, n
     case 'blur':
       return [containZoom(srcW, srcH, FULL), 5];
     case 'splitBottom':
-      return [containZoom(srcW, srcH, SPLIT_BOTTOM), 5];
+      // Action Split: båda halvorna fyller alltid sin yta, så att bara video syns kant i kant
+      return [1, 5];
   }
 }
 
@@ -53,7 +54,7 @@ export function defaultViews(srcW: number, srcH: number): Record<ViewKey, View> 
     crop: { cx: 0.5, cy: 0.5, zoom: 1 },
     blur: { cx: 0.5, cy: 0.5, zoom: containZoom(srcW, srcH, FULL) },
     splitTop: { cx: 0.5, cy: 0.5, zoom: 1.6 },
-    splitBottom: { cx: 0.5, cy: 0.5, zoom: containZoom(srcW, srcH, SPLIT_BOTTOM) },
+    splitBottom: { cx: 0.5, cy: 0.5, zoom: 1 },
   };
 }
 

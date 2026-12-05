@@ -37,7 +37,6 @@ export class Timeline {
   private footLen: HTMLElement;
   private footEnd: HTMLElement;
   private zoomBtn: HTMLButtonElement;
-  private thumbs: Thumb[] = [];
   private v0 = 0;
   private v1 = 1;
   private zoomed = false;
@@ -75,9 +74,10 @@ export class Timeline {
 
     this.bind();
     store.on((_p, reason) => {
+      if (reason === 'thumbs-other') return;
       if (reason === 'media') {
-        this.thumbs = [];
         this.zoomed = false;
+        this.zoomBtn.querySelector('span')!.textContent = 'Zooma';
         this.selectedMarker = null;
       }
       if (reason !== 'view') this.render();
@@ -86,10 +86,9 @@ export class Timeline {
     new ResizeObserver(() => this.render()).observe(this.track);
   }
 
-  addThumb(t: Thumb) {
-    this.thumbs.push(t);
-    this.thumbs.sort((a, b) => a.t - b.t);
-    this.drawCanvas();
+  /** Miniatyrer för det aktiva klippet */
+  private get thumbs(): Thumb[] {
+    return store.thumbs(store.activeClip()?.id);
   }
 
   private get duration() {

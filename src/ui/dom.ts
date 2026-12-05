@@ -149,6 +149,6 @@ export function toggle(label: string, value: boolean, onChange: (v: boolean) => 
   };
 }
 
-export function section(title: string, ...children: Child[]) {
+export function section(title: string | HTMLElement, ...children: Child[]) {
   return h('section', { class: 'card' }, h('h3', { class: 'card-title' }, title), ...children);
 }

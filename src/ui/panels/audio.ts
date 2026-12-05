@@ -80,7 +80,7 @@ export function audioPanel(app: AppCtx): Panel {
           { class: `list-item${selected === r.id ? ' is-selected' : ''}`, 'data-id': r.id },
           h('div', { class: 'list-item-head' },
             h('span', { class: 'badge badge-radio' }, svgIcon(ICONS.radio, 'w-4 h-4'), `Radio #${i + 1}`),
-            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(r.start) }, `▶ ${fmtTime(store.timeMap().toOutput(r.start))}`),
+            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(r.start) }, `▶ ${fmtTime(store.toGlobal(r.start))}`),
             h('button', { type: 'button', class: 'icon-btn danger', 'aria-label': 'Ta bort intervall', onclick: () => {
               store.update((q) => (q.ranges = q.ranges.filter((x) => x.id !== r.id)), 'ranges');
               renderRanges();
@@ -166,8 +166,9 @@ export function audioPanel(app: AppCtx): Panel {
   }
 
   const card1 = section('Volym', gameVol.el);
+  const radioTitle = h('span', null, 'Radioskydd');
   const card2 = section(
-    'Radioskydd',
+    radioTitle,
     h('p', { class: 'hint' }, 'Muta eller sänk spelljudet där bilradion spelar upphovsrättsskyddad musik. Visas som band under tidslinjen.'),
     h('button', { type: 'button', class: 'btn-neon-cyan w-full', onclick: addRange }, svgIcon(ICONS.plus, 'w-5 h-5'), 'Lägg till intervall vid spelhuvud'),
     rangeList,
@@ -176,6 +177,8 @@ export function audioPanel(app: AppCtx): Panel {
 
   function refresh(reason: string) {
     gameVol.set(store.get().gameVolume);
+    const n = store.clips.length;
+    radioTitle.textContent = n > 1 ? `Radioskydd · klipp ${store.get().active + 1} av ${n}` : 'Radioskydd';
     if (reason === 'media' || reason === 'init') {
       renderRanges();
       renderMusic();

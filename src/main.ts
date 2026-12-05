@@ -26,7 +26,9 @@ function boot() {
 
   const preview = new Preview();
   const timeline = new Timeline(preview);
-  const fileInput = h('input', { type: 'file', accept: ACCEPT, class: 'hidden', 'aria-hidden': 'true' });
+  const fileInput = h('input', { type: 'file', accept: ACCEPT, multiple: true, class: 'hidden', 'aria-hidden': 'true' });
+  /** Vad nästa filval gör: lägga till klipp eller ersätta det aktiva */
+  let pickMode: 'add' | 'replace' = 'add';
 
   const tabs: { id: TabId; label: string; icon: string }[] = [
     { id: 'clip', label: 'Klipp', icon: ICONS.scissors },
@@ -40,7 +42,11 @@ function boot() {
   const app: AppCtx = {
     preview,
     timeline,
-    pickVideo: () => fileInput.click(),
+    pickVideo: (mode = 'add') => {
+      pickMode = mode;
+      fileInput.multiple = mode === 'add';
+      fileInput.click();
+    },
     showTab,
   };
 
@@ -62,13 +68,14 @@ function boot() {
       h('h1', { class: 'brand-xl' }, 'LI3'),
       h('p', { class: 'brand-xl-sub' }, 'SHORTS STUDIO'),
       h('p', { class: 'tagline' }, 'Gör YouTube Shorts av dina spelklipp – direkt i mobilen. Ingen server, ingen uppladdning.')),
-    h('button', { type: 'button', class: 'import-btn', onclick: () => fileInput.click() },
+    h('button', { type: 'button', class: 'import-btn', onclick: () => app.pickVideo('add') },
       svgIcon(ICONS.upload, 'w-12 h-12'),
       h('span', { class: 'import-btn-title' }, 'VÄLJ SPELKLIPP'),
-      h('span', { class: 'import-btn-sub' }, 'MP4 · MOV · WEBM från kamerarullen')),
+      h('span', { class: 'import-btn-sub' }, 'MP4 · MOV · WEBM · välj ett eller flera klipp')),
     importStatus,
     h('ul', { class: 'feature-list' },
       h('li', null, '✂️ Trimma upp till 60 s med fingret'),
+      h('li', null, '🎞️ Lägg ihop flera klipp till en Short'),
       h('li', null, '🔥 Hitta explosioner & skottlossning automatiskt'),
       h('li', null, '📻 Radioskydd mot upphovsrättsmusik'),
       h('li', null, `⚡ ${webCodecsLikelySupported() ? 'Hårdvaruaccelererad WebCodecs-export' : 'Export via MediaRecorder'} i 1080×1920`)),
@@ -105,39 +112,95 @@ function boot() {
   }
 
   store.on((_p, reason) => {
-    if (reason === 'view') return;
+    if (reason === 'view' || reason === 'thumbs' || reason === 'thumbs-other') return;
     panels[current].refresh(reason);
     if (reason === 'media') for (const k of Object.keys(panels) as TabId[]) if (k !== current) panels[k].refresh('media');
   });
 
   /* ---------- Import ---------- */
-  let thumbSignal = { cancelled: false };
-  fileInput.addEventListener('change', async () => {
-    const file = fileInput.files?.[0];
-    fileInput.value = '';
-    if (!file) return;
-    importStatus.textContent = `Läser ${file.name} (${fmtBytes(file.size)})…`;
+  function showEditor(on: boolean) {
+    importScreen.classList.toggle('hidden', on);
+    editor.classList.toggle('hidden', !on);
+    tabBtns.forEach((b) => (b.disabled = !on));
+    document.body.classList.toggle('has-media', on);
+  }
+
+  // Miniatyrer genereras ett klipp i taget (en avkodare åt gången – snällt mot mobilens minne)
+  let thumbQueue: Promise<void> = Promise.resolve();
+  const queueThumbs = (id: string, file: File, duration: number) => {
+    thumbQueue = thumbQueue.then(() =>
+      store.fileOf(id) ? generateThumbs(file, duration, 32, 72, (t) => store.addThumb(id, t), { get cancelled() { return !store.fileOf(id); } }).catch(() => {}) : undefined,
+    );
+  };
+
+  /** Läser metadata med ett eget, tillfälligt videoelement (förhandsvisningen störs inte). */
+  async function probe(file: File) {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.muted = true;
+    const url = URL.createObjectURL(file);
+    v.src = url;
     try {
-      preview.load(file);
-      const info = await probeFile(file, preview.video);
-      thumbSignal.cancelled = true;
-      thumbSignal = { cancelled: false };
-      store.loadMedia(file, info);
-      importScreen.classList.add('hidden');
-      editor.classList.remove('hidden');
-      tabBtns.forEach((b) => (b.disabled = false));
-      document.body.classList.add('has-media');
+      return await probeFile(file, v);
+    } finally {
+      v.removeAttribute('src');
+      v.load();
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  fileInput.addEventListener('change', async () => {
+    const files = [...(fileInput.files ?? [])];
+    fileInput.value = '';
+    if (!files.length) return;
+    const mode = pickMode;
+    pickMode = 'add';
+    const first = !store.clips.length;
+    let firstNew = -1;
+    let added = 0;
+    for (const file of files) {
+      importStatus.textContent = `Läser ${file.name} (${fmtBytes(file.size)})…`;
+      try {
+        const info = await probe(file);
+        const active = store.activeClip();
+        if (mode === 'replace' && active) {
+          store.replaceClip(active.id, file, info);
+          queueThumbs(store.activeClip()!.id, file, info.duration);
+        } else {
+          const id = store.addClip(file, info);
+          if (firstNew < 0) firstNew = store.clips.findIndex((c) => c.id === id);
+          queueThumbs(id, file, info.duration);
+        }
+        added++;
+        if (files.length === 1) {
+          toast(`${info.width}×${info.height} · ${info.fps ? `${info.fps} fps` : 'okänd fps'} · ${info.duration.toFixed(1)} s`, 'ok');
+          if (info.duration > 60 && first) setTimeout(() => toast('Klippet är längre än 60 s – trimma eller tryck "Hitta höjdpunkter"'), 3400);
+        }
+      } catch (err) {
+        console.error(err);
+        importStatus.textContent = `${file.name}: ${(err as Error).message}`;
+        toast(`${file.name}: ${(err as Error).message}`, 'error', 6000);
+      }
+    }
+    if (!added) return;
+    if (files.length > 1) toast(`🎞️ ${added} klipp tillagda · totalt ${store.sequence().duration.toFixed(1)} s`, 'ok');
+    if (firstNew >= 0) {
+      // Visa det första nya klippet (tom → första klippet; annars det man nyss lade till)
+      if (store.get().active !== firstNew) store.setActive(firstNew);
+      else store.emit('media');
+    }
+    if (first) {
+      showEditor(true);
       showTab('clip');
       for (const k of Object.keys(panels) as TabId[]) panels[k].refresh('init');
-      preview.seek(0);
-      requestAnimationFrame(() => timeline.render());
-      toast(`${info.width}×${info.height} · ${info.fps ? `${info.fps} fps` : 'okänd fps'} · ${info.duration.toFixed(1)} s`, 'ok');
-      if (info.duration > 60) setTimeout(() => toast('Klippet är längre än 60 s – trimma eller tryck "Hitta höjdpunkter"'), 3400);
-      void generateThumbs(file, info.duration, 32, 72, (t) => timeline.addThumb(t), thumbSignal);
-    } catch (err) {
-      console.error(err);
-      importStatus.textContent = (err as Error).message;
-      toast((err as Error).message, 'error', 6000);
+    }
+    requestAnimationFrame(() => timeline.render());
+  });
+
+  store.on((_p, reason) => {
+    if (reason === 'clips' && !store.clips.length) {
+      showEditor(false);
+      importStatus.textContent = '';
     }
   });
 

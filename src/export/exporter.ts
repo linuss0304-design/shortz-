@@ -3,7 +3,7 @@ import { OUT_W, OUT_H } from '../types';
 import { Compositor } from '../core/compositor';
 import { radioGain } from '../core/audioMix';
 import { getAudioCtx, disablePitchCorrection } from '../core/audioCtx';
-import { TimeMap } from '../core/timemap';
+import { Sequence } from '../core/timemap';
 import { loadFonts } from '../core/fonts';
 import { prepareMusic } from './musicPrep';
 import type { ExportJob, WorkerMsg } from './export.worker';
@@ -19,12 +19,12 @@ export interface ExportResult {
 }
 
 export interface ExportRequest {
-  file: File;
+  /** En fil per klipp, i samma ordning som spec.clips */
+  files: File[];
   spec: RenderSpec;
   audio: AudioSpec;
   musicFile: File | null;
   music: MusicSettings | null;
-  sourceSampleRate: number | null;
   fps: 30 | 60;
   quality: 'standard' | 'high';
 }
@@ -48,12 +48,15 @@ export class ExportSession {
   private recorderStop: (() => void) | null = null;
   /** Element som "låses upp" direkt i klick-gesten, så att fallbacken får spela ljud på iOS. */
   private kit: RecorderKit | null = null;
+  private req: ExportRequest;
 
-  constructor(private req: ExportRequest) {}
+  constructor(req: ExportRequest) {
+    this.req = req;
+  }
 
   /** Måste anropas synkront i klick-hanteraren. */
   prime() {
-    this.kit = primeRecorderKit(this.req.file, this.req.musicFile);
+    this.kit = primeRecorderKit(this.req.files[0], this.req.musicFile);
   }
 
   cancel() {
@@ -64,14 +67,14 @@ export class ExportSession {
 
   async runWebCodecs(onProgress: Progress): Promise<ExportResult> {
     const { req } = this;
-    // Musiken följer utdatatiden, som blir längre med slow-motion
-    const dur = new TimeMap(req.audio.trimStart, req.audio.trimEnd, req.spec.slowmo).duration;
+    // Musiken följer utdatatiden för hela sekvensen (blir längre med slow-motion)
+    const dur = new Sequence(req.spec.clips).duration;
     let music: ExportJob['music'] = null;
     if (req.musicFile && req.music) {
       onProgress(0, 'Förbereder musik…');
-      music = await prepareMusic(req.musicFile, req.music, dur, req.sourceSampleRate ?? 48000);
+      music = await prepareMusic(req.musicFile, req.music, dur, 48000);
     }
-    const job: ExportJob = { file: req.file, spec: req.spec, audio: req.audio, music, fps: req.fps, quality: req.quality };
+    const job: ExportJob = { files: req.files, spec: req.spec, audio: req.audio, music, fps: req.fps, quality: req.quality };
     return new Promise<ExportResult>((resolve, reject) => {
       const w = new ExportWorker();
       this.worker = w;
@@ -117,7 +120,7 @@ export class ExportSession {
 
   async runRecorder(onProgress: Progress): Promise<ExportResult> {
     if (this.cancelled) throw new Error('Avbruten');
-    const kit = this.kit ?? primeRecorderKit(this.req.file, this.req.musicFile);
+    const kit = this.kit ?? primeRecorderKit(this.req.files[0], this.req.musicFile);
     try {
       return await recordRealtime(this.req, kit, onProgress, (stop) => (this.recorderStop = stop));
     } finally {
@@ -143,18 +146,24 @@ interface RecorderKit {
   dest: MediaStreamAudioDestinationNode;
   gameGain: GainNode;
   musicGain: GainNode | null;
+  /** Byter videoelementets källa (nästa klipp); föregående objekt-URL släpps direkt */
+  setVideo(file: File): void;
   dispose(): void;
 }
 
 function primeRecorderKit(file: File, musicFile: File | null): RecorderKit {
   const ac = getAudioCtx();
-  const urls: string[] = [];
+  let vurl: string | null = null;
+  let murl: string | null = null;
   const video = document.createElement('video');
   video.playsInline = true;
   video.preload = 'auto';
-  const vurl = URL.createObjectURL(file);
-  urls.push(vurl);
-  video.src = vurl;
+  const setVideo = (f: File) => {
+    if (vurl) URL.revokeObjectURL(vurl);
+    vurl = URL.createObjectURL(f);
+    video.src = vurl;
+  };
+  setVideo(file);
   const dest = ac.createMediaStreamDestination();
   const gameGain = ac.createGain();
   // Ljudet går bara till inspelningen, inte till högtalaren
@@ -164,14 +173,13 @@ function primeRecorderKit(file: File, musicFile: File | null): RecorderKit {
   let musicGain: GainNode | null = null;
   if (musicFile) {
     music = new Audio();
-    const murl = URL.createObjectURL(musicFile);
-    urls.push(murl);
+    murl = URL.createObjectURL(musicFile);
     music.src = murl;
     music.preload = 'auto';
     musicGain = ac.createGain();
     ac.createMediaElementSource(music).connect(musicGain).connect(dest);
   }
-  // Lås upp uppspelning inom gesten (iOS)
+  // Lås upp uppspelning inom gesten (iOS) – samma element återanvänds sedan för alla klipp
   for (const el of [video, music]) {
     if (!el) continue;
     const p = el.play();
@@ -184,6 +192,7 @@ function primeRecorderKit(file: File, musicFile: File | null): RecorderKit {
     dest,
     gameGain,
     musicGain,
+    setVideo,
     dispose() {
       video.pause();
       music?.pause();
@@ -193,7 +202,8 @@ function primeRecorderKit(file: File, musicFile: File | null): RecorderKit {
         music.removeAttribute('src');
         music.load();
       }
-      urls.forEach((u) => URL.revokeObjectURL(u));
+      if (vurl) URL.revokeObjectURL(vurl);
+      if (murl) URL.revokeObjectURL(murl);
     },
   };
 }
@@ -223,6 +233,11 @@ function waitEvent(el: HTMLMediaElement, ev: string, timeout = 8000) {
   });
 }
 
+/**
+ * Realtidsinspelning av hela sekvensen. Klippen spelas ett i taget i samma (upplåsta) videoelement;
+ * medan nästa klipp laddas och söks fram är MediaRecorder pausad, så att den inspelade tidslinjen
+ * blir sömlös. Musiken pausas och synkas om vid varje klippstart.
+ */
 async function recordRealtime(
   req: ExportRequest,
   kit: RecorderKit,
@@ -243,15 +258,10 @@ async function recordRealtime(
   const ctx = canvas.getContext('2d', { alpha: false })!;
   const comp = new Compositor();
   const { spec, audio, fps } = req;
+  const seq = new Sequence(spec.clips);
+  const n = spec.clips.length;
 
-  video.pause();
-  video.currentTime = audio.trimStart;
-  await waitEvent(video, 'seeked', 5000);
-  if (music && req.music) {
-    music.currentTime = req.music.offset;
-    kit.musicGain!.gain.value = req.music.volume;
-  }
-  comp.drawFrame(ctx, W, H, { img: video, w: video.videoWidth, h: video.videoHeight }, spec, audio.trimStart);
+  if (music && req.music) kit.musicGain!.gain.value = req.music.volume;
 
   const canvasStream = (canvas as HTMLCanvasElement & { captureStream(fps?: number): MediaStream }).captureStream(fps);
   const stream = new MediaStream([...canvasStream.getVideoTracks(), ...kit.dest.stream.getAudioTracks()]);
@@ -272,90 +282,121 @@ async function recordRealtime(
     running = false;
   });
 
-  const map = new TimeMap(audio.trimStart, audio.trimEnd, spec.slowmo);
   let drawSpec = spec;
   const drawTimes: number[] = [];
   let enhanceDropped = false;
-  const muteSlow = spec.slowmo.enabled && spec.slowmo.audio === 'mute';
-  /*
-   * Slow-motion i realtid: videoelementets hastighet följer samma mappning som WebCodecs-exporten.
-   * Bild och ljud kommer från samma element och glider därför aldrig isär, men hastighetsbytet måste
-   * ske nära gränsen – annars hamnar slow-mo-avsnittet förskjutet. Därför (1) en timer riktad exakt
-   * mot nästa gräns och (2) lookahead i ritloopen utifrån uppmätt tid per bildruta.
-   */
-  const boundaries = map.slow ? [map.slow.a, map.slow.b] : [];
-  let frameWall = 1 / 30; // uppmätt tid mellan ritningar (s), glidande medel
-  let lastWall = performance.now();
-  let rateTimer: ReturnType<typeof setTimeout> | undefined;
-  const syncRate = (lookahead: number) => {
-    const t = video.currentTime;
-    // byt redan nu om gränsen ligger närmare än halva nästa ritintervall
-    const tq = t + lookahead * video.playbackRate * 0.5;
-    const rate = map.rateAt(boundaries.some((x) => t < x && tq >= x) ? tq : t);
-    if (Math.abs(video.playbackRate - rate) > 1e-3) video.playbackRate = rate;
-    clearTimeout(rateTimer);
-    const next = boundaries.find((x) => x > t + 1e-3);
-    if (next !== undefined && running) {
-      const wall = (next - t) / video.playbackRate;
-      rateTimer = setTimeout(() => syncRate(0), Math.max(0, wall * 1000 - 4));
+  disablePitchCorrection(video);
+
+  for (let k = 0; k < n && running; k++) {
+    const clip = spec.clips[k];
+    const map = seq.maps[k];
+    if (k > 0) {
+      kit.setVideo(req.files[k]);
+      await waitEvent(video, 'loadedmetadata');
     }
-  };
-  const draw = () => {
-    const t = video.currentTime;
-    const now = performance.now();
-    frameWall = 0.8 * frameWall + 0.2 * Math.min(0.5, (now - lastWall) / 1000);
-    lastWall = now;
-    syncRate(frameWall);
-    const g = audio.gameVolume * radioGain(audio.ranges, t) * (muteSlow ? 1 - map.slowAmount(t) : 1);
-    kit.gameGain.gain.setTargetAtTime(g, ac.currentTime, 0.01);
-    const d0 = performance.now();
-    comp.drawFrame(ctx, W, H, { img: video, w: video.videoWidth, h: video.videoHeight }, drawSpec, t);
-    // Realtidsinspelning: hinner enheten inte med förbättringen tappas bildrutor. Mät bildrutorna
-    // 5–14 (efter uppvärmning) och stäng av förbättringen om medianen klart överskrider budgeten.
-    if (drawSpec.enhance && drawTimes.length < 15) {
-      drawTimes.push(performance.now() - d0);
-      if (drawTimes.length === 15) {
-        const m = drawTimes.slice(5).sort((x, y) => x - y)[5];
-        if (m > 1000 / fps) {
-          drawSpec = { ...drawSpec, enhance: false };
-          enhanceDropped = true;
+    video.pause();
+    video.currentTime = clip.trimStart;
+    await waitEvent(video, 'seeked', 5000);
+    if (!running) break;
+    const src = () => ({ img: video, w: video.videoWidth, h: video.videoHeight });
+    comp.drawFrame(ctx, W, H, src(), drawSpec, k, clip.trimStart, seq.offsets[k]);
+    if (music && req.music) music.currentTime = req.music.offset + seq.offsets[k];
+
+    const muteSlow = clip.slowmo.enabled && clip.slowmo.audio === 'mute';
+    /*
+     * Slow-motion i realtid: videoelementets hastighet följer samma mappning som WebCodecs-exporten.
+     * Bild och ljud kommer från samma element och glider därför aldrig isär, men hastighetsbytet måste
+     * ske nära gränsen – annars hamnar slow-mo-avsnittet förskjutet. Därför (1) en timer riktad exakt
+     * mot nästa gräns och (2) lookahead i ritloopen utifrån uppmätt tid per bildruta.
+     */
+    // Gränser: slow-motion-intervallet och klippets slut (då pausas video + inspelning direkt,
+    // så att inget efter trim-slutet hinner spelas in – annars förskjuts efterföljande klipp)
+    const boundaries = (map.slow ? [map.slow.a, map.slow.b] : []).concat(clip.trimEnd);
+    let frameWall = 1 / 30;
+    let lastWall = performance.now();
+    let rateTimer: ReturnType<typeof setTimeout> | undefined;
+    let clipRunning = true;
+    const endClip = () => {
+      if (!clipRunning) return;
+      clipRunning = false;
+      clearTimeout(rateTimer);
+      video.pause();
+      music?.pause();
+      if (k < n - 1 && rec.state === 'recording') rec.pause();
+    };
+    const syncRate = (lookahead: number) => {
+      const t = video.currentTime;
+      if (t >= clip.trimEnd - 0.002) return endClip();
+      const tq = t + lookahead * video.playbackRate * 0.5;
+      const rate = map.rateAt(boundaries.some((x) => t < x && tq >= x) ? tq : t);
+      if (Math.abs(video.playbackRate - rate) > 1e-3) video.playbackRate = rate;
+      clearTimeout(rateTimer);
+      const next = boundaries.find((x) => x > t + 1e-3);
+      if (next !== undefined && clipRunning) {
+        const wall = (next - t) / video.playbackRate;
+        rateTimer = setTimeout(() => syncRate(0), Math.max(0, wall * 1000 - 4));
+      }
+    };
+    const draw = () => {
+      const t = video.currentTime;
+      const now = performance.now();
+      frameWall = 0.8 * frameWall + 0.2 * Math.min(0.5, (now - lastWall) / 1000);
+      lastWall = now;
+      syncRate(frameWall);
+      const g = audio.gameVolume * radioGain(clip.ranges, t) * (muteSlow ? 1 - map.slowAmount(t) : 1);
+      kit.gameGain.gain.setTargetAtTime(g, ac.currentTime, 0.01);
+      const d0 = performance.now();
+      comp.drawFrame(ctx, W, H, src(), drawSpec, k, Math.min(t, clip.trimEnd));
+      // Realtidsinspelning: hinner enheten inte med förbättringen tappas bildrutor. Mät bildrutorna
+      // 5–14 (efter uppvärmning) och stäng av förbättringen om medianen klart överskrider budgeten.
+      if (drawSpec.enhance && drawTimes.length < 15) {
+        drawTimes.push(performance.now() - d0);
+        if (drawTimes.length === 15) {
+          const m = drawTimes.slice(5).sort((x, y) => x - y)[5];
+          if (m > 1000 / fps) {
+            drawSpec = { ...drawSpec, enhance: false };
+            enhanceDropped = true;
+          }
         }
       }
-    }
-    onProgress(Math.min(0.99, map.toOutput(t) / map.duration), 'Spelar in i realtid (kompatibilitetsläge)…');
-    if (t >= audio.trimEnd || video.ended) running = false;
-  };
-
-  disablePitchCorrection(video);
-  video.playbackRate = map.rateAt(audio.trimStart);
-  rec.start(500);
-  await video.play();
-  if (music) await music.play().catch(() => {});
-  // Vid slow-motion kommer nya videobildrutor glesare – rita med rAF så att overlays animeras mjukt
-  const vfc = 'requestVideoFrameCallback' in video && !map.slow;
-  await new Promise<void>((resolve) => {
-    const loop = () => {
-      if (!running) return resolve();
-      draw();
-      if (!running) return resolve();
-      if (vfc) (video as HTMLVideoElement).requestVideoFrameCallback(loop);
-      else requestAnimationFrame(loop);
+      const o = seq.toGlobal(k, Math.min(t, clip.trimEnd));
+      onProgress(Math.min(0.99, o / seq.duration), `Spelar in i realtid${n > 1 ? ` · klipp ${k + 1}/${n}` : ''} (kompatibilitetsläge)…`);
+      if (t >= clip.trimEnd || video.ended) endClip();
     };
-    loop();
-    // säkerhetsnät om bildruteanrop slutar komma (t.ex. vid sista bildrutan)
-    const guard = setInterval(() => {
-      if (!running || video.currentTime >= audio.trimEnd || video.ended || video.paused) {
-        running = false;
-        clearInterval(guard);
-        resolve();
-      }
-    }, 250);
-  });
-  clearTimeout(rateTimer);
-  video.pause();
-  music?.pause();
-  rec.stop();
-  await stopped;
+
+    video.playbackRate = map.rateAt(clip.trimStart);
+    kit.gameGain.gain.value = audio.gameVolume * radioGain(clip.ranges, clip.trimStart);
+    if (k === 0) rec.start(500);
+    else rec.resume();
+    await video.play();
+    if (music) await music.play().catch(() => {});
+    // Vid slow-motion kommer nya videobildrutor glesare – rita med rAF så att overlays animeras mjukt
+    const vfc = 'requestVideoFrameCallback' in video && !map.slow;
+    await new Promise<void>((resolve) => {
+      const loop = () => {
+        if (!running || !clipRunning) return resolve();
+        draw();
+        if (!running || !clipRunning) return resolve();
+        if (vfc) (video as HTMLVideoElement).requestVideoFrameCallback(loop);
+        else requestAnimationFrame(loop);
+      };
+      loop();
+      // säkerhetsnät om bildruteanrop slutar komma (t.ex. vid sista bildrutan)
+      const guard = setInterval(() => {
+        if (!running || !clipRunning || video.currentTime >= clip.trimEnd || video.ended || video.paused) {
+          endClip();
+          clearInterval(guard);
+          resolve();
+        }
+      }, 250);
+    });
+    // Pausa inspelningen medan nästa klipp laddas – ingen frusen bild eller tystnad i filen
+    endClip();
+  }
+  if (rec.state !== 'inactive') {
+    rec.stop();
+    await stopped;
+  }
   canvasStream.getTracks().forEach((t) => t.stop());
   if (aborted) throw new Error('Avbruten');
   const type = rec.mimeType || mimeType || 'video/webm';

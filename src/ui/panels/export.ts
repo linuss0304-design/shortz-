@@ -98,20 +98,20 @@ export function exportPanel(app: AppCtx): Panel {
 
   async function start(forceRecorder = false) {
     const p = store.get();
-    if (!store.file || !p.media) return toast('Importera ett klipp först', 'error');
+    const files = store.clips.map((c) => store.fileOf(c.id));
+    if (!files.length || files.some((f) => !f)) return toast('Importera ett klipp först', 'error');
     app.preview.pause();
     const req = {
-      file: store.file,
+      files: files as File[],
       spec: store.renderSpec(),
       audio: store.audioSpec(),
       musicFile: store.musicFile,
       music: p.music ? { ...p.music } : null,
-      sourceSampleRate: p.media.audioSampleRate,
       fps: p.exportSettings.fps,
       quality: p.exportSettings.quality,
     };
     session = new ExportSession(req);
-    const useRecorder = forceRecorder || p.exportSettings.engine === 'recorder' || !wc || !p.media.demuxable;
+    const useRecorder = forceRecorder || p.exportSettings.engine === 'recorder' || !wc || store.clips.some((c) => !c.media.demuxable);
     // Lås upp media-element medan vi fortfarande är i klick-gesten (iOS)
     if (useRecorder) session.prime();
 
@@ -208,10 +208,29 @@ export function exportPanel(app: AppCtx): Panel {
   function refresh() {
     const p = store.get();
     if (!p.media) return;
-    const len = store.timeMap().duration;
-    const modeName = { crop: 'Full 9:16 Crop', blur: 'Leonida Blur-Fill', split: 'Action Split' }[p.mode];
-    const slow = p.slowmo.enabled ? ` · slow-mo ${p.slowmo.speed}× (${p.slowmo.mode === 'all' ? 'hela' : 'intervall'})` : '';
-    summary.textContent = `${len.toFixed(1)} s · ${modeName}${slow} · ${p.subtitles.length} undertexter · ${p.ranges.length} radioskydd${p.music ? ' · musik' : ''}${p.exportSettings.enhance ? ' · ✨ förbättrad' : ''}`;
+    const clips = store.clips;
+    const len = store.sequence().duration;
+    const modeName = { crop: 'Full 9:16 Crop', blur: 'Leonida Blur-Fill', split: 'Action Split' };
+    const modes = [...new Set(clips.map((c) => modeName[c.mode]))].join(' / ');
+    const slowN = clips.filter((c) => c.slowmo.enabled).length;
+    const slow = slowN
+      ? clips.length > 1
+        ? ` · slow-mo i ${slowN} klipp`
+        : ` · slow-mo ${p.slowmo.speed}× (${p.slowmo.mode === 'all' ? 'hela' : 'intervall'})`
+      : '';
+    const subs = clips.reduce((a, c) => a + c.subtitles.length, 0);
+    const ranges = clips.reduce((a, c) => a + c.ranges.length, 0);
+    const extras = [
+      p.hook.enabled ? 'hook' : '',
+      subs ? `${subs} undertexter` : '',
+      ranges ? `${ranges} radioskydd` : '',
+      p.music ? 'musik' : '',
+      p.frame.enabled ? `neonröd ram (${{ thin: 'tunn', medium: 'mellan', strong: 'kraftig' }[p.frame.strength]})` : '',
+      p.exportSettings.enhance ? '✨ förbättrad' : '',
+    ].filter(Boolean);
+    summary.textContent =
+      `${len.toFixed(1)} s · ${clips.length > 1 ? `${clips.length} klipp · ` : ''}${modes}${slow} · ${extras.length ? extras.join(' · ') : 'rent klipp (inga tillägg)'}` +
+      (len > 60 ? ' · ⚠️ över 60 s' : '');
     syncEnhance();
   }
 

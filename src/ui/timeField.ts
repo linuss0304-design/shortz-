@@ -4,7 +4,7 @@ import { h, svgIcon, ICONS } from './dom';
 
 /**
  * Tidskodsfält. Lagrar alltid källtid men visar:
- *  - 'output': tid i den färdiga Shorten (tar hänsyn till trim och slow-motion) – det tittaren ser
+ *  - 'output': tid i den färdiga Shorten (alla klipp, trim och slow-motion) – det tittaren ser
  *  - 'source': tid relativt klippstart i originalklippet
  * Knappen sätter värdet från spelhuvudet.
  */
@@ -23,8 +23,8 @@ export function timeField(
     autocomplete: 'off',
     spellcheck: false,
   });
-  const toShown = (abs: number) => (space === 'output' ? store.timeMap().toOutput(abs) : abs - store.get().trimStart);
-  const fromShown = (v: number) => (space === 'output' ? store.timeMap().toSource(v) : v + store.get().trimStart);
+  const toShown = (abs: number) => (space === 'output' ? store.toGlobal(abs) : abs - store.get().trimStart);
+  const fromShown = (v: number) => (space === 'output' ? store.fromGlobal(v) : v + store.get().trimStart);
   const sync = () => {
     if (document.activeElement !== input) input.value = fmtTime(toShown(get()));
   };

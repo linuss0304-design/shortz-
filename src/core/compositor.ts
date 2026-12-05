@@ -1,9 +1,9 @@
-import type { RenderSpec, HookSettings, Subtitle, SubtitleStyle, Accent } from '../types';
+import type { RenderSpec, HookSettings, Subtitle, SubtitleStyle, Accent, FrameStrength } from '../types';
 import { OUT_W, OUT_H } from '../types';
 import { placement, regionsFor, clamp, type Rect } from './geometry';
 import { makeCanvas, ctx2d, type AnyCanvas, type Ctx2D } from './canvas';
 import { FONT_DISPLAY, FONT_HEAVY } from './fonts';
-import { TimeMap } from './timemap';
+import { Sequence } from './timemap';
 
 export const NEON_PINK = '#ff2a85';
 export const NEON_CYAN = '#00f0ff';
@@ -153,43 +153,47 @@ export class Compositor {
 
   /**
    * Ritar en komplett 9:16-bildruta. ctx kan ha valfri upplösning – allt ritas i 1080x1920-koordinater.
-   * @param tSrc källtid (sek) – används för undertexter/radiomarkering
-   * @param tOut utdatatid (sek, 0 = exportens början). Beräknas via slow-motion-mappningen om den utelämnas.
+   * @param clipIndex vilket klipp i spec.clips bilden kommer från (beskärning, undertexter)
+   * @param tSrc källtid (sek) i klippet – används för undertexter
+   * @param tOut utdatatid (sek, 0 = början av hela videon). Beräknas från sekvensen om den utelämnas.
    */
-  drawFrame(ctx: Ctx2D, W: number, H: number, src: FrameSource | null, spec: RenderSpec, tSrc: number, tOut?: number) {
+  drawFrame(ctx: Ctx2D, W: number, H: number, src: FrameSource | null, spec: RenderSpec, clipIndex: number, tSrc: number, tOut?: number) {
+    const clip = spec.clips[clipIndex];
     ctx.setTransform(W / OUT_W, 0, 0, H / OUT_H, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.fillStyle = '#07020f';
+    ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, OUT_W, OUT_H);
 
-    if (src && src.w > 0 && src.h > 0) {
-      for (const { key, rect } of regionsFor(spec.mode)) {
-        const p = placement(src.w, src.h, rect, spec.views[key], key);
-        const covers = p.x <= rect.x + 0.5 && p.y <= rect.y + 0.5 && p.x + p.w >= rect.x + rect.w - 0.5 && p.y + p.h >= rect.y + rect.h - 0.5;
-        if (!covers || spec.mode === 'blur') this.drawBlurBackground(ctx, src, rect, spec.blur.darken, spec.blur.neon);
-        drawPlaced(ctx, src, p, rect);
-        if (spec.mode === 'blur' && spec.blur.neon && !covers) {
-          if (p.y > rect.y + 4) neonLine(ctx, p.y - 3, 6);
-          if (p.y + p.h < rect.y + rect.h - 4) neonLine(ctx, p.y + p.h - 3, 6);
+    if (clip && src && src.w > 0 && src.h > 0) {
+      for (const { key, rect } of regionsFor(clip.mode)) {
+        const r = clip.mode === 'split' ? snapSplit(rect, H) : rect;
+        const p = placement(src.w, src.h, r, clip.views[key], key);
+        const covers = p.x <= r.x + 0.5 && p.y <= r.y + 0.5 && p.x + p.w >= r.x + r.w - 0.5 && p.y + p.h >= r.y + r.h - 0.5;
+        // Action Split: båda halvorna fyller alltid sin yta (cover) – ingen bakgrund, ingen avdelare
+        if (clip.mode === 'blur' || (!covers && clip.mode !== 'split')) this.drawBlurBackground(ctx, src, r, clip.blur.darken, clip.blur.neon);
+        drawPlaced(ctx, src, p, r);
+        if (clip.mode === 'blur' && clip.blur.neon && !covers) {
+          if (p.y > r.y + 4) neonLine(ctx, p.y - 3, 6);
+          if (p.y + p.h < r.y + r.h - 4) neonLine(ctx, p.y + p.h - 3, 6);
         }
       }
-      if (spec.mode === 'split') splitDivider(ctx);
       if (spec.enhance) this.enhancer.apply(ctx, W, H);
       ctx.setTransform(W / OUT_W, 0, 0, H / OUT_H, 0, 0);
     }
+    if (spec.frame?.enabled) drawNeonFrame(ctx, spec.frame.strength);
 
-    const map = new TimeMap(spec.trimStart, spec.trimEnd, spec.slowmo);
-    const outT = tOut ?? map.toOutput(tSrc);
-    const clipDur = Math.max(0.01, map.duration);
-    const hookState = hookTiming(spec.hook, outT, clipDur);
+    const seq = new Sequence(spec.clips);
+    const outT = tOut ?? seq.toGlobal(clipIndex, tSrc);
+    const total = Math.max(0.01, seq.duration);
+    const hookState = hookTiming(spec.hook, outT, total);
     if (hookState && (spec.hook.style === 'wasted' || spec.hook.style === 'busted')) {
       desaturate(ctx, hookState.inP * hookState.outP, spec.hook.style);
     }
     if (hookState) drawHook(ctx, spec.hook, hookState);
-    drawSubtitles(ctx, spec.subtitles, spec.subStyle, tSrc);
+    if (clip) drawSubtitles(ctx, clip.subtitles, spec.subStyle, tSrc);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
 
@@ -259,12 +263,53 @@ function neonLine(ctx: Ctx2D, y: number, h: number) {
   ctx.restore();
 }
 
-function splitDivider(ctx: Ctx2D) {
+/**
+ * Action Split: gränsen mellan halvorna läggs på en hel pixel i målupplösningen. Annars kantutjämnas
+ * båda halvorna mot bakgrunden på samma pixelrad och det syns en mörk söm. Halvorna möts kant i kant.
+ */
+function snapSplit(rect: Rect, H: number): Rect {
+  const ys = (Math.round(H / 2) * OUT_H) / H;
+  return rect.y === 0 ? { ...rect, h: ys } : { ...rect, y: ys, h: OUT_H - ys };
+}
+
+export const FRAME_WIDTH: Record<FrameStrength, number> = { thin: 8, medium: 16, strong: 28 };
+
+/**
+ * Valfri neonröd ram (#ff1a3c/#ff2a4b) med vanlig Canvas 2D – fyllda rektanglar och linjära
+ * gradienter, ingen ctx.filter och ingen shadowBlur (billigt även i workers och på mobil).
+ */
+export function drawNeonFrame(ctx: Ctx2D, strength: FrameStrength) {
+  const t = FRAME_WIDTH[strength] ?? 16;
+  const glow = t * 3;
   ctx.save();
-  const y = OUT_H / 2;
-  ctx.fillStyle = '#07020f';
-  ctx.fillRect(0, y - 7, OUT_W, 14);
-  neonLine(ctx, y - 4, 8);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  // 1) Inre sken: gradient från kanten och inåt på alla fyra sidor
+  const side = (x0: number, y0: number, x1: number, y1: number, x: number, y: number, w: number, h: number) => {
+    const g = ctx.createLinearGradient(x0, y0, x1, y1);
+    g.addColorStop(0, 'rgba(255,26,60,0.55)');
+    g.addColorStop(0.35, 'rgba(255,26,60,0.22)');
+    g.addColorStop(1, 'rgba(255,26,60,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+  };
+  side(0, t, 0, t + glow, 0, t, OUT_W, glow); // överkant
+  side(0, OUT_H - t, 0, OUT_H - t - glow, 0, OUT_H - t - glow, OUT_W, glow); // nederkant
+  side(t, 0, t + glow, 0, t, t, glow, OUT_H - 2 * t); // vänster
+  side(OUT_W - t, 0, OUT_W - t - glow, 0, OUT_W - t - glow, t, glow, OUT_H - 2 * t); // höger
+  // 2) Själva ramen
+  const band = (c: string, inset: number, w: number) => {
+    ctx.fillStyle = c;
+    ctx.fillRect(inset, inset, OUT_W - 2 * inset, w);
+    ctx.fillRect(inset, OUT_H - inset - w, OUT_W - 2 * inset, w);
+    ctx.fillRect(inset, inset + w, w, OUT_H - 2 * inset - 2 * w);
+    ctx.fillRect(OUT_W - inset - w, inset + w, w, OUT_H - 2 * inset - 2 * w);
+  };
+  band('#ff1a3c', 0, t);
+  // 3) Ljus "neonrörs"-kärna mitt i ramen
+  const core = Math.max(2, Math.round(t * 0.3));
+  band('#ff2a4b', Math.round((t - core * 2) / 2), core * 2);
+  band('#ff9aa8', Math.round((t - core) / 2), core);
   ctx.restore();
 }
 

@@ -106,7 +106,7 @@ export function textPanel(app: AppCtx): Panel {
     const p = store.get();
     const subs = [...p.subtitles].sort((a, b) => a.start - b.start);
     if (!subs.length) {
-      subList.replaceChildren(h('p', { class: 'empty' }, 'Inga undertexter. Spola till rätt ställe och tryck "Ny undertext".'));
+      subList.replaceChildren(h('p', { class: 'empty' }, store.clips.length > 1 ? 'Inga undertexter i det här klippet (valfritt). Spola till rätt ställe och tryck "Ny undertext".' : 'Inga undertexter (valfritt). Spola till rätt ställe och tryck "Ny undertext".'));
       return;
     }
     subList.replaceChildren(
@@ -122,7 +122,7 @@ export function textPanel(app: AppCtx): Panel {
           { class: 'list-item' },
           h('div', { class: 'list-item-head' },
             h('span', { class: 'badge' }, `#${i + 1}`),
-            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(s.start + 0.01) }, `▶ ${fmtTime(store.timeMap().toOutput(s.start))}`),
+            h('button', { type: 'button', class: 'chip', onclick: () => app.preview.seek(s.start + 0.01) }, `▶ ${fmtTime(store.toGlobal(s.start))}`),
             h('button', { type: 'button', class: 'icon-btn danger', 'aria-label': 'Ta bort undertext', onclick: () => {
               upd((q) => (q.subtitles = q.subtitles.filter((x) => x.id !== s.id)), 'subs');
               renderSubs();
@@ -163,8 +163,9 @@ export function textPanel(app: AppCtx): Panel {
   const karaoke = toggle('Karaoke-highlight (ord för ord)', st().karaoke, (v) => upd((p) => (p.subStyle.karaoke = v)));
   const upper = toggle('VERSALER', st().uppercase, (v) => upd((p) => (p.subStyle.uppercase = v)));
 
+  const subTitle = h('span', null, 'Undertexter');
   const subCard = section(
-    'Undertexter',
+    subTitle,
     h('button', { type: 'button', class: 'btn-neon w-full', onclick: addSub }, svgIcon(ICONS.plus, 'w-5 h-5'), 'Ny undertext vid spelhuvud'),
     subList,
     h('button', { type: 'button', class: 'btn-sm', onclick: () => srtInput.click() }, 'Importera .srt'),
@@ -181,6 +182,9 @@ export function textPanel(app: AppCtx): Panel {
 
   function refresh(reason: string) {
     const hk = hook();
+    const n = store.clips.length;
+    subTitle.textContent = n > 1 ? `Undertexter · klipp ${store.get().active + 1} av ${n}` : 'Undertexter';
+    enabled.set(hk.enabled);
     styleBtns.forEach((b, i) => b.setAttribute('aria-pressed', String(STYLES[i].id === hk.style)));
     stars.el.classList.toggle('hidden', hk.style !== 'wanted');
     if (reason === 'media' || reason === 'init') renderSubs();

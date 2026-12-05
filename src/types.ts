@@ -112,45 +112,81 @@ export interface SlowMoSettings {
   audio: 'pitch' | 'mute';
 }
 
+export type FrameStrength = 'thin' | 'medium' | 'strong';
+
+/** Valfri neonröd ram runt hela bilden (av som standard). */
+export interface FrameSettings {
+  enabled: boolean;
+  strength: FrameStrength;
+}
+
+/** Ett klipp i sekvensen. Allt här är per klipp (trim, beskärning, slow-mo, markörer, radioskydd, undertexter). */
+export interface ClipData {
+  id: string;
+  media: MediaInfo;
+  trimStart: number;
+  trimEnd: number;
+  mode: CropMode;
+  views: Record<ViewKey, View>;
+  blur: BlurSettings;
+  slowmo: SlowMoSettings;
+  markers: Marker[];
+  /** Källtid i just detta klipp */
+  ranges: RadioRange[];
+  /** Källtid i just detta klipp */
+  subtitles: Subtitle[];
+}
+
+/**
+ * Projektet. Fälten från `media` till `subtitles` är accessorer mot det *aktiva* klippet
+ * (se state.ts) – därför fungerar panelerna oförändrat och redigerar alltid klippet som är valt.
+ */
 export interface Project {
+  clips: ClipData[];
+  active: number;
   media: MediaInfo | null;
   trimStart: number;
   trimEnd: number;
   mode: CropMode;
   views: Record<ViewKey, View>;
   blur: BlurSettings;
-  gameVolume: number;
+  slowmo: SlowMoSettings;
+  markers: Marker[];
   ranges: RadioRange[];
+  subtitles: Subtitle[];
+  gameVolume: number;
   music: MusicSettings | null;
   hook: HookSettings;
-  subtitles: Subtitle[];
   subStyle: SubtitleStyle;
-  markers: Marker[];
-  slowmo: SlowMoSettings;
+  frame: FrameSettings;
   exportSettings: ExportSettings;
 }
 
-/** Det som behövs för att rita en bildruta – serialiserbart till Web Worker. */
-export interface RenderSpec {
+/** Det som behövs för att rita ett klipps bildrutor – serialiserbart till Web Worker. */
+export interface ClipSpec {
+  id: string;
+  trimStart: number;
+  trimEnd: number;
   mode: CropMode;
   views: Record<ViewKey, View>;
   blur: BlurSettings;
-  hook: HookSettings;
-  subtitles: Subtitle[];
-  subStyle: SubtitleStyle;
-  trimStart: number;
-  trimEnd: number;
   slowmo: SlowMoSettings;
+  ranges: RadioRange[];
+  subtitles: Subtitle[];
+}
+
+/** Hela sekvensen: klippen i ordning + globala tillägg. */
+export interface RenderSpec {
+  clips: ClipSpec[];
+  hook: HookSettings;
+  subStyle: SubtitleStyle;
+  frame: FrameSettings;
   enhance: boolean;
 }
 
 export interface AudioSpec {
-  trimStart: number;
-  trimEnd: number;
   gameVolume: number;
-  ranges: RadioRange[];
   musicVolume: number;
-  slowmo: SlowMoSettings;
 }
 
 export const OUT_W = 1080;
